@@ -4,11 +4,14 @@
   const { encodeWav } = window.QCWav;
   const { cleanTranscript, isNoise, isQuestion, isEcho } = window.QCText;
   const { ScriptFollower } = window.QCFollow;
+  const AdaptiveTheme = window.QCAdaptiveTheme;
   const { SpeechTracker, shouldHold, switchDelayMs, appendAnswer } = window.QCAnswerPolicy;
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
 
   let S = {};
+  let sampledTheme = null; // 跟随屏幕时最近一次采样推导出的配色
+  let sampledError = null; // 跟随屏幕采样失败的原因
   const state = {
     listening: false,
     starting: false,
@@ -130,9 +133,39 @@
   // 外观 / 标签页
   // -------------------------------------------------------------------------
 
+  function updateThemeHint() {
+    const el = $('themeHint');
+    if (!el) return;
+    if (S.theme !== 'auto') {
+      el.hidden = true;
+      el.textContent = '';
+      return;
+    }
+    el.hidden = false;
+    if (sampledError === 'screen-permission') {
+      el.textContent = '跟随屏幕需要「屏幕与系统录音」权限：请到下方「声音来源」点「打开系统设置」授权，然后点「立即重启」。';
+    } else if (sampledError) {
+      el.textContent = '暂时读不到屏幕颜色，稍后会自动重试。';
+    } else if (sampledTheme) {
+      el.textContent = `正在跟随屏幕（当前主色 ${sampledTheme.base}）`;
+    } else {
+      el.textContent = '正在读取屏幕颜色…';
+    }
+  }
+
   function applyLook() {
+    const root = document.documentElement;
+    const adaptive = S.theme === 'auto' && sampledTheme;
+    root.dataset.theme = adaptive ? (sampledTheme.isLight ? 'light' : 'dark') : S.theme === 'light' ? 'light' : 'dark';
+    if (AdaptiveTheme) {
+      for (const k of AdaptiveTheme.COLOR_VARS) {
+        if (adaptive) root.style.setProperty(k, sampledTheme.vars[k]);
+        else root.style.removeProperty(k);
+      }
+    }
     document.documentElement.style.setProperty('--fs', `${S.fontSize || 15}px`);
     document.documentElement.style.setProperty('--prompter-fs', `${S.prompterFontSize || 28}px`);
+    updateThemeHint();
     $('unprotectedBadge').hidden = !!S.contentProtection && !S.protectionForced;
     const kbd = $('kbdAsk'); // 出现第一条回答后，这段提示就不在页面里了
     if (kbd) kbd.textContent = formatAccel(S.shortcuts && S.shortcuts.ask);
@@ -2004,6 +2037,54 @@
     btn.disabled = false;
   }
 
+  function setTransferResult(text, kind) {
+    const el = $('settingsTransferResult');
+    if (!el) return;
+    el.className = 'test-result' + (kind ? ' ' + kind : '');
+    el.textContent = text || '';
+  }
+
+  async function exportSettingsConfig() {
+    try {
+      const includeSecrets = $('exportSecrets').checked;
+      setTransferResult('选择保存位置…', '');
+      const res = await window.qc.exportSettings({ includeSecrets });
+      if (!res || res.canceled) {
+        setTransferResult('');
+        return;
+      }
+      setTransferResult(`已导出：${res.name}${includeSecrets ? '（含 API Key，请妥善保管）' : ''}`, 'ok');
+    } catch (err) {
+      setTransferResult(`导出失败：${(err && err.message) || err}`, 'err');
+    }
+  }
+
+  async function importSettingsConfig() {
+    try {
+      await savePending();
+      setTransferResult('选择配置文件…', '');
+      const res = await window.qc.importSettings();
+      if (!res || res.canceled) {
+        setTransferResult('');
+        return;
+      }
+      for (const k of Object.keys(pendingPatch)) delete pendingPatch[k];
+      const prevSave = S.saveSessions;
+      S = res.settings;
+      if (prevSave && !S.saveSessions) {
+        state.session.dropped = true;
+        newSession();
+      }
+      fillSettingsForm();
+      applyLook();
+      onSettingsChanged(S);
+      flashSaved();
+      setTransferResult('配置已导入', 'ok');
+    } catch (err) {
+      setTransferResult(`导入失败：${(err && err.message) || err}`, 'err');
+    }
+  }
+
   function setupSettings() {
     const f = form();
     f.addEventListener('submit', (e) => e.preventDefault());
@@ -2018,7 +2099,7 @@
       }
       S[el.name] = v;
       pendingPatch[el.name] = v;
-      if (el.name === 'opacity' || el.name === 'fontSize') applyLook();
+      if (el.name === 'opacity' || el.name === 'fontSize' || el.name === 'theme') applyLook();
       updateSettingLabels();
       flushPatch();
     };
@@ -2045,6 +2126,8 @@
 
     document.querySelectorAll('[data-perm]').forEach((btn) => btn.addEventListener('click', () => window.qc.openPrivacy(btn.dataset.perm)));
     $('btnImportContext').addEventListener('click', importContextFiles);
+    $('btnExportSettings').addEventListener('click', exportSettingsConfig);
+    $('btnImportSettings').addEventListener('click', importSettingsConfig);
     $('btnRelaunch').addEventListener('click', () => window.qc.relaunch());
     $('btnReplayGuide').addEventListener('click', () => openOnboard(1));
     $('btnQuit').addEventListener('click', () => window.qc.quit());
@@ -2412,6 +2495,22 @@
     window.qc.onShortcut(onShortcut);
     window.qc.onState(onAppState);
     window.qc.onTestAudio((bytes) => playTestAudio(bytes).catch((err) => showStatus('测试音频失败：' + err.message)));
+    if (window.qc.onThemeSample) {
+      window.qc.onThemeSample((payload) => {
+        if (!payload) return;
+        if (payload.error) {
+          sampledTheme = null;
+          sampledError = payload.error;
+          if (S.theme === 'auto') applyLook();
+          return;
+        }
+        if (!payload.color || !AdaptiveTheme) return;
+        sampledError = null;
+        if (sampledTheme && sampledTheme.base === payload.color) return;
+        sampledTheme = AdaptiveTheme.derivePalette(payload.color);
+        if (S.theme === 'auto') applyLook();
+      });
+    }
     onAppState(await window.qc.getState());
     window.__qcShortcut = onShortcut;
     renderAnswerNav();

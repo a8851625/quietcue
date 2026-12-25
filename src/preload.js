@@ -11,6 +11,8 @@ function subscribe(channel, cb) {
 contextBridge.exposeInMainWorld('qc', {
   getSettings: () => ipcRenderer.invoke('settings:get'),
   setSettings: (patch) => ipcRenderer.invoke('settings:set', patch),
+  exportSettings: (opts) => ipcRenderer.invoke('settings:export', opts),
+  importSettings: () => ipcRenderer.invoke('settings:import'),
   transcribe: (wavBytes, provider) => ipcRenderer.invoke('asr:transcribe', wavBytes, provider),
   ask: (payload) => ipcRenderer.invoke('ai:ask', payload),
   cancelAsk: (id) => ipcRenderer.invoke('ai:cancel', id),
@@ -46,4 +48,5 @@ contextBridge.exposeInMainWorld('qc', {
   onShortcut: (cb) => subscribe('shortcut', cb),
   onState: (cb) => subscribe('app:state', cb),
   onTestAudio: (cb) => subscribe('test:audio', cb),
+  onThemeSample: (cb) => subscribe('theme:sample', cb),
 });

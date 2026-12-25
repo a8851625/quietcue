@@ -31,7 +31,7 @@ function setupPage() {
   const shortcuts = { ask: 'CommandOrControl+Shift+Enter' };
   const settings = {
     deepseekKey: 'test-key', asrProvider: 'deepseek', asrKey: '', captureSystem: true, captureMic: true, micDeviceId: 'default',
-    vadSensitivity: 0.5, pauseMs: 700, autoAnswer: true, context: '', opacity: 0.94, fontSize: 15, contentProtection: true, saveSessions: true, rtUrl: 'wss://x', rtKey: 'k',
+    vadSensitivity: 0.5, pauseMs: 700, autoAnswer: true, context: '', opacity: 0.94, fontSize: 15, theme: 'dark', contentProtection: true, saveSessions: true, rtUrl: 'wss://x', rtKey: 'k',
     prompterText: '', prompterSpeed: 30, prompterFontSize: 28, onboarded: true, platform: 'darwin', shortcuts, defaultShortcuts: shortcuts,
   };
   const T = { asks: [], cancels: [], transcribes: [], caps: {}, sendAi: null, sendAsr: null, saves: [], streams: [], streamOpts: [], pushed: [], stopped: [] };
@@ -41,6 +41,15 @@ function setupPage() {
   window.qc = {
     getSettings: async () => ({ ...settings }),
     setSettings: async (patch) => ({ ...Object.assign(settings, patch) }),
+    exportSettings: async (opts) => {
+      T.exportOpts = opts;
+      return { ok: true, name: 'QuietCue-settings.json' };
+    },
+    importSettings: async () => {
+      T.importCalls = (T.importCalls || 0) + 1;
+      Object.assign(settings, T.importedPatch || {});
+      return { ok: true, settings: { ...settings } };
+    },
     getState: async () => ({ clickThrough: false, shortcutErrors: {} }),
     transcribe: (_wav, provider) => new Promise((resolve) => T.transcribes.push({ provider, ok: (text) => resolve({ ok: true, text }), fail: (error) => resolve({ ok: false, error }) })),
     ask: async (payload) => {
@@ -71,6 +80,7 @@ function setupPage() {
     onShortcut: () => {},
     onState: () => {},
     onTestAudio: () => {},
+    onThemeSample: (cb) => (T.sendTheme = cb),
   };
 
   document.addEventListener('DOMContentLoaded', () => {
@@ -103,6 +113,7 @@ function setupPage() {
   });
 
   T.wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  T.settings = () => ({ ...settings });
   T.listen = async () => {
     $('btnListen').click();
     await T.wait(50);
@@ -372,6 +383,76 @@ const CASES = {
     await T.wait(600);
     const calls = JSON.stringify(T.caps.them.calls);
     T.check('当前监听立即用上新的停顿和灵敏度', calls.includes('["pause",1200]') && calls.includes('["sensitivity",0.8]'), calls);
+  },
+
+  '8. 切换皮肤': async () => {
+    const sel = document.getElementById('settingsForm').elements.theme;
+    T.check('默认是深色皮肤', document.documentElement.dataset.theme === 'dark' && sel.value === 'dark');
+    sel.value = 'light';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await T.wait(600);
+    T.check('切到浅色皮肤后实时生效并保存', document.documentElement.dataset.theme === 'light' && T.settings().theme === 'light' && getComputedStyle(document.body).backgroundColor === 'rgb(245, 246, 248)', {
+      theme: document.documentElement.dataset.theme,
+      saved: T.settings().theme,
+      bg: getComputedStyle(document.body).backgroundColor,
+    });
+    sel.value = 'dark';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await T.wait(600);
+    T.check('切回深色皮肤后恢复', document.documentElement.dataset.theme === 'dark' && T.settings().theme === 'dark');
+  },
+
+  '8. 跟随屏幕皮肤': async () => {
+    const sel = document.getElementById('settingsForm').elements.theme;
+    sel.value = 'auto';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await T.wait(600);
+    T.check('切到跟随屏幕会保存', T.settings().theme === 'auto' && typeof T.sendTheme === 'function');
+    const hint = document.getElementById('themeHint');
+    T.check('跟随屏幕时显示当前状态提示', !hint.hidden && hint.textContent.includes('正在读取屏幕颜色'));
+    T.sendTheme({ color: '#f0f0f0' });
+    await T.wait(30);
+    const root = document.documentElement;
+    const lightBg = QCAdaptiveTheme.derivePalette('#f0f0f0').vars['--bg'];
+    T.check('收到浅色屏幕主色后按浅色模式渲染', root.dataset.theme === 'light' && root.style.getPropertyValue('--bg') === lightBg, {
+      theme: root.dataset.theme,
+      bg: root.style.getPropertyValue('--bg'),
+      expected: lightBg,
+    });
+    T.check('提示里显示采样到的主色', hint.textContent.includes('#f0f0f0'), hint.textContent);
+    T.sendTheme({ error: 'screen-permission' });
+    await T.wait(30);
+    T.check('没有屏幕录制权限时给出提示并回退固定深色', root.style.getPropertyValue('--bg') === '' && hint.textContent.includes('权限'), hint.textContent);
+    T.sendTheme({ color: '#101418' });
+    await T.wait(30);
+    T.check('收到暗色屏幕主色后切成暗色', root.dataset.theme === 'dark' && root.style.getPropertyValue('--bg') === QCAdaptiveTheme.derivePalette('#101418').vars['--bg']);
+    sel.value = 'dark';
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    await T.wait(600);
+    T.check('切回固定皮肤时清掉自适应变量', root.dataset.theme === 'dark' && root.style.getPropertyValue('--bg') === '', root.style.getPropertyValue('--bg'));
+  },
+
+  '导出 / 导入配置': async () => {
+    document.querySelector('[data-tab="settings"]').click();
+    const btnExport = document.getElementById('btnExportSettings');
+    btnExport.click();
+    await T.wait(50);
+    T.check('默认导出不包含 API Key', T.exportOpts && T.exportOpts.includeSecrets === false, JSON.stringify(T.exportOpts));
+    document.getElementById('exportSecrets').checked = true;
+    btnExport.click();
+    await T.wait(50);
+    T.check('勾选后导出包含 API Key', T.exportOpts && T.exportOpts.includeSecrets === true);
+    T.importedPatch = { theme: 'light', fontSize: 20, opacity: 0.8, context: '导入的资料' };
+    document.getElementById('btnImportSettings').click();
+    await T.wait(100);
+    const fontSize = document.getElementById('settingsForm').elements.fontSize;
+    T.check('导入后界面和表单同步更新', document.documentElement.dataset.theme === 'light' && fontSize.value === '20' && document.getElementById('contextInput').value === '导入的资料' && T.importCalls === 1, {
+      theme: document.documentElement.dataset.theme,
+      fontSize: fontSize.value,
+      context: document.getElementById('contextInput').value,
+      calls: T.importCalls,
+    });
+    T.check('显示导入结果', document.getElementById('settingsTransferResult').textContent.includes('已导入'));
   },
 
   '记录：清空时还没转写完的话、没生成完的回答': async () => {

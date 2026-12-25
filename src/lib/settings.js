@@ -5,6 +5,12 @@ const RANGES = {
   pauseMs: [400, 1500],
 };
 
+const THEMES = ['dark', 'light', 'auto'];
+
+function normalizeTheme(value) {
+  return THEMES.includes(value) ? value : 'dark';
+}
+
 // 有范围限制的数字夹到范围内，其他原样返回
 function clampSetting(key, value) {
   const range = RANGES[key];
@@ -16,6 +22,7 @@ function normalizeSettings(raw, defaults) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const out = { ...defaults, ...src, shortcuts: { ...defaults.shortcuts, ...(typeof src.shortcuts === 'object' ? src.shortcuts : {}) } };
   for (const k of Object.keys(RANGES)) out[k] = clampSetting(k, Number.isFinite(out[k]) ? out[k] : defaults[k]);
+  if ('theme' in defaults) out.theme = normalizeTheme(out.theme);
   // 加这个字段之前就填过 Key 的是老用户，不用再走新手引导
   if (typeof src.onboarded !== 'boolean') out.onboarded = Boolean(src.deepseekKey || src.asrKey);
   return out;
@@ -26,4 +33,4 @@ function idsToAbort(activeIds, id, keepId) {
   return [...activeIds].filter((x) => x !== id && !(typeof keepId === 'string' && x === keepId));
 }
 
-module.exports = { clampSetting, normalizeSettings, idsToAbort };
+module.exports = { clampSetting, normalizeSettings, idsToAbort, normalizeTheme };

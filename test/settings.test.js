@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 
-const { clampSetting, normalizeSettings, idsToAbort } = require('../src/lib/settings');
+const { clampSetting, normalizeSettings, idsToAbort, normalizeTheme } = require('../src/lib/settings');
 
 const DEFAULTS = { deepseekKey: '', asrKey: '', pauseMs: 700, onboarded: false, opacity: 0.94, shortcuts: { ask: 'A', listen: 'B' } };
 
@@ -32,6 +32,20 @@ test('normalizeSettings：文件损坏时用默认值，快捷键逐项合并', 
   assert.deepEqual(normalizeSettings(null, DEFAULTS), DEFAULTS);
   assert.deepEqual(normalizeSettings({ shortcuts: { ask: 'X' } }, DEFAULTS).shortcuts, { ask: 'X', listen: 'B' });
   assert.deepEqual(normalizeSettings({ shortcuts: null }, DEFAULTS).shortcuts, DEFAULTS.shortcuts);
+});
+
+test('theme：只允许 dark / light / auto，非法值回退 dark', () => {
+  const D = { ...DEFAULTS, theme: 'dark' };
+  assert.equal(normalizeTheme('light'), 'light');
+  assert.equal(normalizeTheme('auto'), 'auto');
+  assert.equal(normalizeTheme('blue'), 'dark');
+  assert.equal(normalizeTheme(undefined), 'dark');
+  assert.equal(normalizeSettings({ theme: 'auto' }, D).theme, 'auto');
+  assert.equal(normalizeSettings({ theme: 'light' }, D).theme, 'light');
+  assert.equal(normalizeSettings({ theme: 'dark' }, D).theme, 'dark');
+  assert.equal(normalizeSettings({ theme: 'blue' }, D).theme, 'dark');
+  assert.equal(normalizeSettings({}, D).theme, 'dark');
+  assert.equal(normalizeSettings(null, D).theme, 'dark');
 });
 
 test('idsToAbort：默认中断其他所有回答，keepId 指定的保留', () => {

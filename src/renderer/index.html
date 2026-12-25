@@ -329,6 +329,15 @@
           <span>回答字号 <em id="fontValue"></em></span>
           <input type="range" name="fontSize" min="12" max="24" step="1" />
         </label>
+        <label class="field">
+          <span>皮肤</span>
+          <select name="theme">
+            <option value="dark">深色（默认）</option>
+            <option value="light">浅色</option>
+            <option value="auto">跟随屏幕</option>
+          </select>
+        </label>
+        <p class="hint" id="themeHint" hidden></p>
       </fieldset>
 
       <fieldset>
@@ -347,6 +356,17 @@
         <label class="check"><input type="checkbox" name="checkUpdates" /><span>启动时检查新版本（只访问 GitHub）</span></label>
       </fieldset>
 
+      <fieldset>
+        <legend>配置</legend>
+        <div class="test-row">
+          <button type="button" class="btn small" id="btnExportSettings">导出配置</button>
+          <button type="button" class="btn small" id="btnImportSettings">导入配置</button>
+          <span class="test-result" id="settingsTransferResult"></span>
+        </div>
+        <label class="check"><input type="checkbox" id="exportSecrets" /><span>导出时包含 API Key（明文保存，注意文件安全）</span></label>
+        <p class="hint">导出窗口、皮肤、快捷键、背景资料等设置，不含会话记录。导入会覆盖当前设置和背景资料；文件里没有 API Key 时保留现有 Key。</p>
+      </fieldset>
+
       <div class="settings-foot">
         <button type="button" class="link" id="btnReplayGuide">重新查看引导</button>
         <span class="saved" id="savedTip">已自动保存</span>
@@ -361,6 +381,7 @@
   <script src="../lib/wav.js"></script>
   <script src="../lib/text.js"></script>
   <script src="../lib/follow.js"></script>
+  <script src="../lib/adaptive-theme.js"></script>
   <script src="answer-policy.js"></script>
   <script src="audio.js"></script>
   <script src="app.js"></script>

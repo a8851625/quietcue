@@ -28,7 +28,9 @@ const { createSessionStore, toMarkdown, exportName } = require('./lib/sessions')
 const profiles = require('./lib/profiles');
 const { openAsrStream, checkStreamUrl } = require('./lib/asr-stream');
 const { parseRelease } = require('./lib/update');
-const { clampSetting, normalizeSettings, idsToAbort } = require('./lib/settings');
+const { clampSetting, normalizeSettings, idsToAbort, normalizeTheme } = require('./lib/settings');
+const settingsTransfer = require('./lib/settings-transfer');
+const adaptiveTheme = require('./lib/adaptive-theme');
 const { extractText, ExtractError, SUPPORTED_EXTS, MAX_FILE_BYTES } = require('./lib/extract');
 
 const IS_MAC = process.platform === 'darwin';
@@ -92,6 +94,7 @@ const DEFAULTS = {
   checkUpdates: true,
   opacity: 0.94,
   fontSize: 15,
+  theme: 'dark', // dark | light | auto（跟随屏幕）
   contentProtection: true,
   hideDockIcon: true,
   macAudioBackend: 'sck', // sck | catap（改了要重启）
@@ -277,6 +280,114 @@ function applyOpacity() {
   if (win && !win.isDestroyed()) win.setOpacity(Math.min(1, Math.max(0.3, Number(settings.opacity) || 0.94)));
 }
 
+function applyTheme() {
+  if (win && !win.isDestroyed()) win.setBackgroundColor(themeBackgroundColor());
+}
+
+const THEME_BG = { dark: '#15171c', light: '#f5f6f8' };
+const THEME_SAMPLE_MS = 1600;
+let sampledColor = null;
+let sampledPalette = null;
+let themeSampleTimer = null;
+let themeSampling = false;
+
+function themeBackgroundColor() {
+  if (settings.theme === 'auto' && sampledPalette) return sampledPalette.vars['--bg'];
+  return settings.theme === 'light' ? THEME_BG.light : THEME_BG.dark;
+}
+
+function stopThemeSampler() {
+  if (themeSampleTimer) {
+    clearTimeout(themeSampleTimer);
+    themeSampleTimer = null;
+  }
+}
+
+function scheduleThemeSample(delay) {
+  stopThemeSampler();
+  if (settings.theme !== 'auto' || !win || win.isDestroyed()) return;
+  themeSampleTimer = setTimeout(() => {
+    themeSampleTimer = null;
+    sampleScreenTheme().finally(() => {
+      if (settings.theme === 'auto' && win && !win.isDestroyed() && win.isVisible()) scheduleThemeSample(THEME_SAMPLE_MS);
+    });
+  }, delay);
+}
+
+function syncThemeSampler(immediate) {
+  const active = settings.theme === 'auto' && win && !win.isDestroyed() && win.isVisible();
+  if (!active) {
+    stopThemeSampler();
+    return;
+  }
+  scheduleThemeSample(immediate ? 0 : THEME_SAMPLE_MS);
+}
+
+function reportThemeError(code) {
+  // 渲染层可能还没订阅上，每次采样都发一遍，跟正常颜色一样处理
+  sendToRenderer('theme:sample', { error: code });
+}
+
+// 定时截一张很小的缩略图，取窗口周围的主色，用来推导自适应皮肤
+async function sampleScreenTheme() {
+  if (themeSampling) return;
+  if (settings.theme !== 'auto' || !win || win.isDestroyed() || !win.isVisible()) return;
+  if (IS_MAC && systemPreferences.getMediaAccessStatus('screen') !== 'granted') {
+    reportThemeError('screen-permission');
+    return;
+  }
+  themeSampling = true;
+  try {
+    const bounds = win.getBounds();
+    const display = screen.getDisplayMatching(bounds);
+    const targetW = 96;
+    const targetH = Math.max(1, Math.round((targetW * display.size.height) / display.size.width));
+    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: targetW, height: targetH } });
+    const source = sources.find((s) => s.display_id === String(display.id)) || (sources.length === 1 ? sources[0] : null);
+    if (!source || source.thumbnail.isEmpty()) return;
+    const thumb = source.thumbnail;
+    const size = thumb.getSize();
+    if (!(size.width > 0) || !(size.height > 0)) return;
+    const sx = size.width / display.size.width;
+    const sy = size.height / display.size.height;
+    // 本窗口会被拍进画面时（macOS，或关掉防录屏时），把窗口区域排除掉，避免采样到自己的颜色
+    const selfInCapture = IS_MAC || !settings.contentProtection || devEnv('QC_NO_PROTECT') === '1';
+    let exclude = null;
+    if (selfInCapture) {
+      exclude = {
+        x: (bounds.x - display.bounds.x) * sx - 1,
+        y: (bounds.y - display.bounds.y) * sy - 1,
+        w: bounds.width * sx + 2,
+        h: bounds.height * sy + 2,
+      };
+    }
+    // 优先看窗口周围一圈，采样结果更贴近窗口旁边的页面 / 幻灯片颜色
+    const padX = Math.max(80, bounds.width * 0.4);
+    const padY = Math.max(80, bounds.height * 0.4);
+    const left = Math.max(display.bounds.x, bounds.x - padX);
+    const top = Math.max(display.bounds.y, bounds.y - padY);
+    const right = Math.min(display.bounds.x + display.size.width, bounds.x + bounds.width + padX);
+    const bottom = Math.min(display.bounds.y + display.size.height, bounds.y + bounds.height + padY);
+    const region = right > left && bottom > top
+      ? { x: (left - display.bounds.x) * sx, y: (top - display.bounds.y) * sy, w: (right - left) * sx, h: (bottom - top) * sy }
+      : null;
+    const bitmap = thumb.toBitmap();
+    let color = region ? adaptiveTheme.extractDominantColor(bitmap, size.width, size.height, { bgra: true, exclude, region }) : null;
+    if (!color) color = adaptiveTheme.extractDominantColor(bitmap, size.width, size.height, { bgra: true, exclude });
+    if (!color || settings.theme !== 'auto') return;
+    if (color !== sampledColor) {
+      sampledColor = color;
+      sampledPalette = adaptiveTheme.derivePalette(color);
+      applyTheme();
+    }
+    sendToRenderer('theme:sample', { color });
+  } catch (err) {
+    if (settings.theme === 'auto') reportThemeError('sample-failed');
+  } finally {
+    themeSampling = false;
+  }
+}
+
 function applyDock() {
   if (!IS_MAC || !app.dock) return;
   if (settings.hideDockIcon) app.dock.hide();
@@ -300,7 +411,7 @@ function createWindow() {
     minHeight: 260,
     frame: false,
     transparent: false,
-    backgroundColor: '#15171c',
+    backgroundColor: themeBackgroundColor(),
     alwaysOnTop: true,
     skipTaskbar: true,
     resizable: true,
@@ -320,6 +431,7 @@ function createWindow() {
   });
 
   applyProtection();
+  applyTheme();
   win.setAlwaysOnTop(true, 'screen-saver');
   // 显示 Dock 图标时无法盖在其他应用的全屏空间上（macOS 限制），设置页有说明
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
@@ -341,9 +453,13 @@ function createWindow() {
     if (devEnv('QC_SNAPSHOT')) win.showInactive();
     else win.show();
   });
-  win.on('show', updateTrayMenu);
+  win.on('show', () => {
+    updateTrayMenu();
+    syncThemeSampler(true);
+  });
   win.on('hide', () => {
     updateTrayMenu();
+    stopThemeSampler();
     sendToRenderer('shortcut', 'windowHidden');
   });
 
@@ -362,6 +478,8 @@ function createWindow() {
     if (!quitting) {
       e.preventDefault();
       win.hide();
+    } else {
+      stopThemeSampler();
     }
   });
 
@@ -1062,6 +1180,14 @@ function coerceSetting(k, v) {
 function applySettingSideEffects(changed) {
   if (!win) return;
   if ('opacity' in changed) applyOpacity();
+  if ('theme' in changed) {
+    if (settings.theme !== 'auto') {
+      sampledColor = null;
+      sampledPalette = null;
+    }
+    applyTheme();
+    syncThemeSampler(true);
+  }
   if ('contentProtection' in changed) applyProtection();
   if ('hideDockIcon' in changed) {
     applyDock();
@@ -1071,44 +1197,105 @@ function applySettingSideEffects(changed) {
   if ('shortcuts' in changed) registerShortcuts();
 }
 
+function applySettingsPatch(patch) {
+  const changed = {};
+  if (!patch || typeof patch !== 'object') return changed;
+  // 资料正文写进当前那套
+  const text = {};
+  for (const k of ['context', 'customPrompt']) if (typeof patch[k] === 'string') text[k] = patch[k].slice(0, 200000);
+  if (Object.keys(text).length) Object.assign(settings, profiles.patchProfile(settings, settings.activeProfile, text));
+  for (const [k, v] of Object.entries(patch)) {
+    if (!(k in DEFAULTS) || ['bounds', 'profiles', 'activeProfile'].includes(k)) continue;
+    if (SECRET_KEYS.includes(k)) {
+      const val = String(v || '').trim();
+      if (val !== getSecret(k) || secretErrors.has(k)) {
+        settings[k] = encryptSecret(val);
+        secretErrors.delete(k);
+        changed[k] = true;
+      }
+    } else if (k === 'shortcuts') {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      const next = { ...DEFAULT_SHORTCUTS, ...settings.shortcuts };
+      for (const [name, accel] of Object.entries(v)) {
+        if (name in DEFAULT_SHORTCUTS) next[name] = String(accel == null ? '' : accel).trim().slice(0, 60);
+      }
+      settings.shortcuts = next;
+      changed.shortcuts = true;
+    } else if (k === 'theme') {
+      const val = normalizeTheme(v);
+      if (settings.theme !== val) {
+        settings.theme = val;
+        changed.theme = true;
+      }
+    } else {
+      const val = coerceSetting(k, v);
+      if (val !== undefined && settings[k] !== val) {
+        settings[k] = val;
+        changed[k] = true;
+      }
+    }
+  }
+  return changed;
+}
+
 function setupIpc() {
   handle('settings:get', () => publicSettings());
 
   handle('settings:set', (_e, patch) => {
     if (!patch || typeof patch !== 'object') return publicSettings();
-    const changed = {};
-    // 资料正文写进当前那套
-    const text = {};
-    for (const k of ['context', 'customPrompt']) if (typeof patch[k] === 'string') text[k] = patch[k].slice(0, 200000);
-    if (Object.keys(text).length) Object.assign(settings, profiles.patchProfile(settings, settings.activeProfile, text));
-    for (const [k, v] of Object.entries(patch)) {
-      if (!(k in DEFAULTS) || ['bounds', 'profiles', 'activeProfile'].includes(k)) continue;
-      if (SECRET_KEYS.includes(k)) {
-        const val = String(v || '').trim();
-        if (val !== getSecret(k) || secretErrors.has(k)) {
-          settings[k] = encryptSecret(val);
-          secretErrors.delete(k);
-          changed[k] = true;
-        }
-      } else if (k === 'shortcuts') {
-        if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
-        const next = { ...DEFAULT_SHORTCUTS, ...settings.shortcuts };
-        for (const [name, accel] of Object.entries(v)) {
-          if (name in DEFAULT_SHORTCUTS) next[name] = String(accel == null ? '' : accel).trim().slice(0, 60);
-        }
-        settings.shortcuts = next;
-        changed.shortcuts = true;
-      } else {
-        const val = coerceSetting(k, v);
-        if (val !== undefined && settings[k] !== val) {
-          settings[k] = val;
-          changed[k] = true;
-        }
-      }
-    }
+    const changed = applySettingsPatch(patch);
     saveSettings();
     applySettingSideEffects(changed);
     return publicSettings();
+  });
+
+  handle('settings:export', async (_e, opts) => {
+    const includeSecrets = Boolean(opts && opts.includeSecrets);
+    const doc = settingsTransfer.buildExport(settings, {
+      includeSecrets,
+      getSecret: (k) => getSecret(k),
+      appVersion: app.getVersion(),
+      now: new Date(),
+    });
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    const res = await withFileDialog(() =>
+      dialog.showSaveDialog(win, {
+        title: '导出配置',
+        defaultPath: path.join(app.getPath('documents'), `QuietCue-settings-${stamp}.json`),
+        filters: [{ name: 'QuietCue 配置', extensions: ['json'] }],
+      })
+    );
+    if (res.canceled || !res.filePath) return { canceled: true };
+    await fs.promises.writeFile(res.filePath, JSON.stringify(doc, null, 2) + '\n', 'utf8');
+    return { ok: true, name: path.basename(res.filePath) };
+  });
+
+  handle('settings:import', async () => {
+    const res = await withFileDialog(() =>
+      dialog.showOpenDialog(win, {
+        title: '导入配置',
+        buttonLabel: '导入',
+        properties: ['openFile'],
+        filters: [{ name: 'QuietCue 配置', extensions: ['json'] }],
+      })
+    );
+    if (res.canceled || !res.filePaths.length) return { canceled: true };
+    const file = res.filePaths[0];
+    const st = await fs.promises.stat(file);
+    if (st.size > 5 * 1024 * 1024) throw new Error('配置文件太大（最多 5 MB）');
+    const doc = settingsTransfer.parseImport(await fs.promises.readFile(file, 'utf8'));
+    const raw = doc.settings;
+    const nextProfiles = Array.isArray(raw.profiles)
+      ? profiles.normalizeProfiles({ profiles: raw.profiles, activeProfile: raw.activeProfile })
+      : null;
+    const changed = applySettingsPatch(raw);
+    if (nextProfiles) {
+      settings.profiles = nextProfiles.profiles;
+      settings.activeProfile = nextProfiles.activeProfile;
+    }
+    saveSettings();
+    applySettingSideEffects(changed);
+    return { ok: true, settings: publicSettings() };
   });
 
   const PROFILE_ACTIONS = {
