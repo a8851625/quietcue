@@ -22,13 +22,19 @@ const {
   systemPreferences,
 } = require('electron');
 const { createSSEParser } = require('./lib/sse');
+const { createTranscriptionCollector } = require('./lib/transcribe-stream');
+const { createAsrMetrics } = require('./lib/asr-metrics');
+const { getMode } = require('./lib/asr-modes');
+const { validateAsrStreamUrl } = require('./lib/asr-stream-url');
+const { openLocalAsrStream } = require('./lib/local-asr-stream');
+const { startServer: startLocalStreamServer } = require('../scripts/asr-stream-server');
 const { buildMessages, buildSummaryMessages } = require('./lib/prompt');
 const { withRetry, describeError, HttpError } = require('./lib/retry');
 const { createSessionStore, toMarkdown, exportName } = require('./lib/sessions');
 const profiles = require('./lib/profiles');
 const { openAsrStream, checkStreamUrl } = require('./lib/asr-stream');
 const { parseRelease } = require('./lib/update');
-const { clampSetting, normalizeSettings, idsToAbort, normalizeTheme } = require('./lib/settings');
+const { clampSetting, normalizeSettings, idsToAbort, normalizeTheme, normalizeAsrMode, normalizeAsrFallback } = require('./lib/settings');
 const settingsTransfer = require('./lib/settings-transfer');
 const adaptiveTheme = require('./lib/adaptive-theme');
 const { extractText, ExtractError, SUPPORTED_EXTS, MAX_FILE_BYTES } = require('./lib/extract');
@@ -82,6 +88,9 @@ const DEFAULTS = {
   asrKey: '',
   asrModel: 'FunAudioLLM/SenseVoiceSmall',
   asrLanguage: '',
+  asrMode: 'balanced', // low | balanced | accurate
+  asrStreamUrl: '', // 本地流式 WebSocket 地址（可选）
+  asrFallback: '', // '' | deepseek | openai
   captureSystem: true,
   captureMic: true,
   micDeviceId: 'default',
@@ -108,6 +117,7 @@ const DEFAULTS = {
 };
 
 const SECRET_KEYS = ['deepseekKey', 'asrKey', 'rtKey'];
+const asrMetrics = createAsrMetrics();
 const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
 const secretErrors = new Set();
 let secretsPlaintext = false;
@@ -743,6 +753,7 @@ function multipart(fields, file) {
 }
 
 async function transcribe(wav, provider = settings.asrProvider) {
+  const startedAt = Date.now();
   const buf = toBuffer(wav);
   if (!buf || buf.length < 100) throw new Error('音频为空');
   if (buf.length > 8 * 1024 * 1024) throw new Error('音频太大');
@@ -760,7 +771,7 @@ async function transcribe(wav, provider = settings.asrProvider) {
   const { body, contentType } = multipart(fields, { name: 'speech.wav', type: 'audio/wav', data: buf });
 
   try {
-    return await withRetry(async (signal) => {
+    const text = await withRetry(async (signal) => {
       const res = await net.fetch(url, {
         method: 'POST',
         headers: { Authorization: `Bearer ${key}`, 'Content-Type': contentType },
@@ -771,8 +782,195 @@ async function transcribe(wav, provider = settings.asrProvider) {
       const json = await res.json();
       return typeof json.text === 'string' ? json.text : '';
     });
+    asrMetrics.record('batch', true, Date.now() - startedAt);
+    return text;
   } catch (err) {
+    asrMetrics.record('batch', false, Date.now() - startedAt, { cancelled: Boolean(err && err.cancelled) });
     throw new Error('转写失败：' + describeError(err));
+  }
+}
+
+function combineSignals(a, b) {
+  if (!a) return b;
+  if (!b) return a;
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([a, b]);
+  const ctrl = new AbortController();
+  const onAbort = () => ctrl.abort();
+  if (a.aborted || b.aborted) ctrl.abort();
+  else {
+    a.addEventListener('abort', onAbort, { once: true });
+    b.addEventListener('abort', onAbort, { once: true });
+  }
+  return ctrl.signal;
+}
+
+// 流式转写：只对 OpenAI 兼容接口请求 stream=true，解析 SSE 并回调增量文字。
+// 不支持流式的服务（或非 openai provider）退回普通 transcribe。
+// opts: { signal, attempts, timeoutMs, totalMs }
+async function transcribeStream(wav, provider = settings.asrProvider, onDelta = () => {}, opts = {}) {
+  const startedAt = Date.now();
+  const buf = toBuffer(wav);
+  if (!buf || buf.length < 100) throw new Error('音频为空');
+  if (buf.length > 8 * 1024 * 1024) throw new Error('音频太大');
+  if (provider !== 'openai') return transcribe(wav, provider);
+  const key = getSecret('asrKey');
+  if (!key) throw new Error('还没填转写服务的 API Key（设置页）');
+
+  const url = `${trimSlash(settings.asrBaseUrl)}/audio/transcriptions`;
+  const fields = {
+    model: settings.asrModel || 'whisper-1',
+    response_format: 'json',
+    stream: 'true',
+  };
+  if (settings.asrLanguage) fields.language = settings.asrLanguage;
+  const { body, contentType } = multipart(fields, { name: 'speech.wav', type: 'audio/wav', data: buf });
+
+  try {
+    const text = await withRetry(
+      async (signal) => {
+        if (opts.signal && opts.signal.aborted) {
+          const stop = new Error('已取消');
+          stop.status = 0;
+          throw stop;
+        }
+        const combined = combineSignals(signal, opts.signal);
+        let attemptEmitted = false;
+        const collector = createTranscriptionCollector((delta, full) => {
+          attemptEmitted = true;
+          asrMetrics.bump('partialEvents');
+          onDelta(delta, full);
+        });
+        const res = await net.fetch(url, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${key}`, 'Content-Type': contentType },
+          body,
+          signal: combined,
+        });
+        if (!res.ok) throw new HttpError(res.status, await readError(res));
+        const type = String((res.headers && res.headers.get && res.headers.get('content-type')) || '').toLowerCase();
+        if (!type.includes('text/event-stream')) {
+          // 有的兼容服务忽略 stream=true，仍然返回普通 JSON，这里按非流式结果兜底。
+          const raw = await res.text();
+          let json;
+          try {
+            json = JSON.parse(raw);
+          } catch (_) {
+            throw new Error('转写服务返回了无法识别的内容');
+          }
+          if (json && json.error) {
+            const e = json.error;
+            throw new Error(typeof e === 'string' ? e : e.message || JSON.stringify(e));
+          }
+          return json && typeof json.text === 'string' ? json.text : '';
+        }
+        if (!res.body) throw new Error('转写服务没有返回内容');
+        const parser = createSSEParser((data) => collector.onData(data));
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        try {
+          for (;;) {
+            if (opts.signal && opts.signal.aborted) {
+              const stop = new Error('已取消');
+              stop.status = 0;
+              throw stop;
+            }
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) parser.push(decoder.decode(value, { stream: true }));
+          }
+          parser.push(decoder.decode());
+          parser.end();
+        } catch (err) {
+          if (opts.signal && opts.signal.aborted) {
+            const stop = new Error('已取消');
+            stop.status = 0;
+            throw stop;
+          }
+          // 已经往界面推过字了就别重试，否则会重复显示一段。
+          if (attemptEmitted) {
+            const stop = new Error(describeError(err));
+            stop.status = 0;
+            throw stop;
+          }
+          throw err;
+        } finally {
+          try {
+            reader.releaseLock();
+          } catch (_) {
+            /* ignore */
+          }
+        }
+        if (collector.error) {
+          if (attemptEmitted) {
+            const stop = new Error(collector.error);
+            stop.status = 0;
+            throw stop;
+          }
+          throw new Error(collector.error);
+        }
+        return collector.text;
+      },
+      { attempts: opts.attempts || 3, timeoutMs: opts.timeoutMs || 15000, totalMs: opts.totalMs || 35000 }
+    );
+    asrMetrics.record('rest-stream', true, Date.now() - startedAt);
+    return text;
+  } catch (err) {
+    const cancelled = Boolean((opts.signal && opts.signal.aborted) || (err && err.cancelled) || (err && err.message === '已取消'));
+    asrMetrics.record('rest-stream', false, Date.now() - startedAt, { cancelled });
+    if (cancelled) {
+      const e = new Error('已取消');
+      e.cancelled = true;
+      throw e;
+    }
+    throw new Error('转写失败：' + describeError(err));
+  }
+}
+
+function fallbackProvider(primary) {
+  const fb = settings.asrFallback;
+  if (!fb || fb === primary || fb === 'realtime') return '';
+  if (fb === 'deepseek' && !getSecret('deepseekKey')) return '';
+  if (fb === 'openai' && !getSecret('asrKey')) return '';
+  return fb;
+}
+
+async function transcribeWithFallback(wav, provider = settings.asrProvider) {
+  try {
+    return await transcribe(wav, provider);
+  } catch (err) {
+    const fb = fallbackProvider(provider);
+    if (!fb) throw err;
+    asrMetrics.bump('fallbacks');
+    console.warn(`[asr] ${provider} 转写失败，自动降级到 ${fb}：${errMsg(err)}`);
+    try {
+      return await transcribe(wav, fb);
+    } catch (err2) {
+      throw new Error(`${errMsg(err)}；备用 ${fb} 也失败：${errMsg(err2)}`);
+    }
+  }
+}
+
+async function transcribeStreamWithFallback(wav, provider = settings.asrProvider, onDelta = () => {}, opts = {}) {
+  let emitted = false;
+  try {
+    return await transcribeStream(
+      wav,
+      provider,
+      (delta, full) => {
+        if (delta || full) emitted = true;
+        onDelta(delta, full);
+      },
+      opts
+    );
+  } catch (err) {
+    if (emitted || (opts && opts.signal && opts.signal.aborted) || (err && err.cancelled)) throw err;
+    const fb = fallbackProvider(provider);
+    if (!fb) throw err;
+    asrMetrics.bump('fallbacks');
+    console.warn(`[asr] ${provider} 流式转写失败，自动降级到 ${fb}：${errMsg(err)}`);
+    const text = await transcribe(wav, fb);
+    onDelta('', text);
+    return text;
   }
 }
 
@@ -960,6 +1158,9 @@ async function summarize(id) {
 
 const asrStreams = new Map();
 let asrStreamSeq = 0;
+const transcribeRequests = new Map();
+const localStreams = new Map();
+let localStreamSeq = 0;
 
 function realtimeOptions() {
   const key = getSecret('rtKey');
@@ -1001,6 +1202,134 @@ function testRealtime() {
       onText: () => {},
       onError: (message) => (error = message),
       onClose: () => (started ? resolve('实时转写接口正常') : reject(new Error(error || '连接被关闭'))),
+    });
+  });
+}
+
+// 本地流式 WebSocket：持续送 PCM，服务端用本地 Qwen3-ASR 做滑动窗口断句。
+let embeddedLocalServer = null;
+let embeddedLocalServerStarting = null;
+
+function localStreamTarget() {
+  const raw = String(settings.asrStreamUrl || '').trim();
+  if (!raw) return null;
+  let u;
+  try {
+    u = new URL(raw);
+  } catch (_) {
+    return null;
+  }
+  if (u.protocol !== 'ws:') return null;
+  if (!['localhost', '127.0.0.1', '::1', '[::1]'].includes(u.hostname)) return null;
+  const host = u.hostname === '::1' || u.hostname === '[::1]' ? '::1' : u.hostname === 'localhost' ? '127.0.0.1' : u.hostname;
+  const port = Number(u.port) || 80;
+  const key = `${host}:${port}|${trimSlash(settings.asrBaseUrl)}|${settings.asrModel}|${getSecret('asrKey')}`;
+  return { host, port, key };
+}
+
+async function ensureEmbeddedLocalServer() {
+  const target = localStreamTarget();
+  if (!target) return null;
+  if (embeddedLocalServer && embeddedLocalServer.key === target.key) return embeddedLocalServer;
+  if (embeddedLocalServerStarting) {
+    await embeddedLocalServerStarting.catch(() => {});
+    if (embeddedLocalServer && embeddedLocalServer.key === target.key) return embeddedLocalServer;
+  }
+  if (embeddedLocalServer) {
+    try {
+      await embeddedLocalServer.close();
+    } catch (_) {
+      /* ignore */
+    }
+    embeddedLocalServer = null;
+  }
+  embeddedLocalServerStarting = (async () => {
+    try {
+      const srv = await startLocalStreamServer({
+        host: target.host,
+        port: target.port,
+        qwenUrl: `${trimSlash(settings.asrBaseUrl)}/audio/transcriptions`,
+        apiKey: getSecret('asrKey'),
+        token: '',
+        model: settings.asrModel || 'qwen3-asr',
+        log: () => {},
+      });
+      embeddedLocalServer = { ...srv, key: target.key };
+      return embeddedLocalServer;
+    } catch (err) {
+      // 端口已被外部服务占用等情况：仍然尝试连接已有服务
+      console.warn('[asr] 内嵌本地流式服务未启动：' + errMsg(err));
+      return null;
+    } finally {
+      embeddedLocalServerStarting = null;
+    }
+  })();
+  return embeddedLocalServerStarting;
+}
+
+function localStreamOptions(opts = {}) {
+  const url = String(settings.asrStreamUrl || '').trim();
+  if (!url) throw new Error('还没填本地流式地址（设置页）');
+  const bad = validateAsrStreamUrl(url);
+  if (bad) throw new Error(bad);
+  const mode = getMode(opts && opts.mode ? opts.mode : settings.asrMode);
+  const merged = {
+    url,
+    token: getSecret('asrKey'),
+    model: settings.asrModel || 'qwen3-asr',
+    language: settings.asrLanguage,
+    mode: mode.name,
+    pauseMs: settings.pauseMs,
+    sensitivity: settings.vadSensitivity,
+    ...(opts && typeof opts === 'object' ? opts : {}),
+  };
+  return { ...merged, mode: mode.name, partialMs: mode.streamPartialMs, maxTailMs: mode.streamMaxTailMs };
+}
+
+function startLocalAsrStream(who, opts = {}) {
+  return ensureEmbeddedLocalServer().then(() => {
+    const id = ++localStreamSeq;
+    const send = (ev) => sendToRenderer('asr:event', { id, who, ...ev });
+    const stream = openLocalAsrStream({
+      ...localStreamOptions(opts),
+      onStart: () => {
+        asrMetrics.bump('wsConnects');
+        send({ type: 'started' });
+      },
+      onText: (t) => {
+        if (t.final) asrMetrics.bump('finalEvents');
+        else asrMetrics.bump('partialEvents');
+        send({ type: 'text', ...t });
+      },
+      onError: (message) => {
+        asrMetrics.bump('wsErrors');
+        console.warn('[asr] 本地流式连接错误：' + message);
+        send({ type: 'error', message });
+      },
+      onClose: () => {
+        localStreams.delete(id);
+        send({ type: 'closed' });
+      },
+    });
+    localStreams.set(id, stream);
+    return id;
+  });
+}
+
+async function testLocalStream() {
+  await ensureEmbeddedLocalServer();
+  return new Promise((resolve, reject) => {
+    let error = '';
+    let started = false;
+    const stream = openLocalAsrStream({
+      ...localStreamOptions(),
+      onStart: () => {
+        started = true;
+        stream.close();
+      },
+      onText: () => {},
+      onError: (message) => (error = message),
+      onClose: () => (started ? resolve('本地流式接口正常') : reject(new Error(error || '连接被关闭'))),
     });
   });
 }
@@ -1195,6 +1524,13 @@ function applySettingSideEffects(changed) {
     setTimeout(() => win && win.setAlwaysOnTop(true, 'screen-saver'), 200);
   }
   if ('shortcuts' in changed) registerShortcuts();
+  if ('asrStreamUrl' in changed) {
+    if (localStreamTarget()) ensureEmbeddedLocalServer();
+    else if (embeddedLocalServer) {
+      embeddedLocalServer.close().catch(() => {});
+      embeddedLocalServer = null;
+    }
+  }
 }
 
 function applySettingsPatch(patch) {
@@ -1226,6 +1562,18 @@ function applySettingsPatch(patch) {
       if (settings.theme !== val) {
         settings.theme = val;
         changed.theme = true;
+      }
+    } else if (k === 'asrMode') {
+      const val = normalizeAsrMode(v);
+      if (settings.asrMode !== val) {
+        settings.asrMode = val;
+        changed.asrMode = true;
+      }
+    } else if (k === 'asrFallback') {
+      const val = normalizeAsrFallback(v);
+      if (settings.asrFallback !== val) {
+        settings.asrFallback = val;
+        changed.asrFallback = true;
       }
     } else {
       const val = coerceSetting(k, v);
@@ -1391,11 +1739,60 @@ function setupIpc() {
 
   handle('asr:transcribe', async (_e, wav, provider) => {
     try {
-      return { ok: true, text: await transcribe(wav, provider) };
+      return { ok: true, text: await transcribeWithFallback(wav, provider) };
     } catch (err) {
       return { ok: false, error: errMsg(err) };
     }
   });
+
+  handle('asr:transcribe-stream', async (_e, id, wav, provider, opts) => {
+    const key = String(id);
+    const controller = new AbortController();
+    transcribeRequests.set(key, controller);
+    try {
+      const safeOpts = opts && typeof opts === 'object' ? opts : {};
+      const text = await transcribeStreamWithFallback(
+        wav,
+        provider,
+        (delta, full) => {
+          sendToRenderer('asr:transcribe-delta', { id, delta, text: full });
+        },
+        { ...safeOpts, signal: controller.signal }
+      );
+      return { ok: true, text };
+    } catch (err) {
+      return { ok: false, error: errMsg(err) };
+    } finally {
+      transcribeRequests.delete(key);
+    }
+  });
+
+  handle('asr:transcribe-cancel', (_e, id) => {
+    const controller = transcribeRequests.get(String(id));
+    if (controller) controller.abort();
+  });
+
+  handle('asr:local-stream-start', async (_e, who, opts) => {
+    try {
+      const id = await startLocalAsrStream(String(who).slice(0, 10), opts && typeof opts === 'object' ? opts : {});
+      return { ok: true, id };
+    } catch (err) {
+      return { ok: false, error: errMsg(err) };
+    }
+  });
+  ipcMain.on('asr:local-stream-push', (e, id, samples, voiced) => {
+    const stream = fromApp(e) && localStreams.get(id);
+    if (stream && samples instanceof Float32Array && samples.length <= 48000) stream.push(samples, voiced === true);
+  });
+  ipcMain.on('asr:local-stream-config', (e, id, opts) => {
+    const stream = fromApp(e) && localStreams.get(id);
+    if (stream && opts && typeof opts === 'object') stream.configure({ pauseMs: opts.pauseMs, sensitivity: opts.sensitivity });
+  });
+  handle('asr:local-stream-stop', (_e, id) => {
+    const stream = localStreams.get(id);
+    if (stream) stream.finish();
+  });
+  handle('asr:metrics', () => asrMetrics.snapshot());
 
   handle('ai:ask', (_e, payload) => {
     const id = String((payload && payload.id) || Date.now()).slice(0, 64);
@@ -1421,6 +1818,9 @@ function setupIpc() {
   handle('test:asr', async () => {
     try {
       if (settings.asrProvider === 'realtime') return { ok: true, message: await testRealtime() };
+      if (settings.asrProvider === 'openai' && settings.asrStreamUrl && !validateAsrStreamUrl(settings.asrStreamUrl)) {
+        return { ok: true, message: await testLocalStream() };
+      }
       const text = await transcribe(silentWav(1));
       return { ok: true, message: `转写接口正常（静音测试返回：${JSON.stringify(text)}）` };
     } catch (err) {

@@ -238,7 +238,28 @@
             <label class="field"><span>模型</span><input name="asrModel" spellcheck="false" placeholder="FunAudioLLM/SenseVoiceSmall" /></label>
             <label class="field"><span>语言（可空）</span><input name="asrLanguage" spellcheck="false" placeholder="zh" /></label>
           </div>
+          <label class="field"><span>本地流式地址（可选）</span><input name="asrStreamUrl" spellcheck="false" placeholder="ws://127.0.0.1:8041/v1/asr/stream" /></label>
+          <p class="hint">填了本地流式服务地址后优先走持续音频流；连接失败自动退回上面的兼容接口。</p>
         </div>
+        <div class="row2">
+          <label class="field">
+            <span>转写模式</span>
+            <select name="asrMode">
+              <option value="low">低延迟</option>
+              <option value="balanced">均衡</option>
+              <option value="accurate">高准确</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>失败时自动改用</span>
+            <select name="asrFallback">
+              <option value="">不自动降级</option>
+              <option value="deepseek">DeepSeek 语音识别</option>
+              <option value="openai">OpenAI 兼容接口</option>
+            </select>
+          </label>
+        </div>
+        <p class="hint" id="asrMetricsHint"></p>
         <div id="asrRealtimeFields">
           <label class="field"><span>接口地址</span><input name="rtUrl" spellcheck="false" placeholder="wss://业务空间ID.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference" /></label>
           <label class="field">
@@ -382,6 +403,9 @@
   <script src="../lib/text.js"></script>
   <script src="../lib/follow.js"></script>
   <script src="../lib/adaptive-theme.js"></script>
+  <script src="../lib/asr-modes.js"></script>
+  <script src="../lib/stable-text.js"></script>
+  <script src="../lib/asr-stream-url.js"></script>
   <script src="answer-policy.js"></script>
   <script src="audio.js"></script>
   <script src="app.js"></script>

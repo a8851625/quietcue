@@ -5,6 +5,9 @@
   const { cleanTranscript, isNoise, isQuestion, isEcho } = window.QCText;
   const { ScriptFollower } = window.QCFollow;
   const AdaptiveTheme = window.QCAdaptiveTheme;
+  const AsrModes = window.QCAsrModes;
+  const { mergePartialText } = window.QCStableText || { mergePartialText: (a, b) => String(b || a || '') };
+  const { validateAsrStreamUrl } = window.QCAsrStreamUrl || { validateAsrStreamUrl: () => '' };
   const { SpeechTracker, shouldHold, switchDelayMs, appendAnswer } = window.QCAnswerPolicy;
   const $ = (id) => document.getElementById(id);
   const params = new URLSearchParams(location.search);
@@ -17,6 +20,8 @@
     starting: false,
     listenGen: 0,
     listenSources: null,
+    localStreamDown: false, // 本地流式连接失败后退回整句转写
+    streamDegraded: false, // 临时文字连续失败后停止快照
     lastManualAt: 0,
     captures: {},
     lines: [],
@@ -40,6 +45,16 @@
   const EARLY_MS = 300; // 对方一停顿就先转写，等确认说完时结果多半已经回来了
   const early = {}; // who → { token, result }
   const live = {}; // 实时转写：who → 通道，见 openLive
+
+  // 本地 OpenAI 兼容转写（Qwen3-ASR）的准流式：边说边发短快照，先显示临时文字。
+  // 具体间隔/上下文长度按 asrMode 动态选择，见 lib/asr-modes.js。
+  const PARTIAL_TICK_MS = 250;
+  const partial = {
+    them: { line: null, busy: false, lastAt: 0, token: 0, failures: 0, cancel: null },
+    me: { line: null, busy: false, lastAt: 0, token: 0, failures: 0, cancel: null },
+  };
+  let partialTimer = null;
+  let renderTimer = null;
 
   const SHORTCUT_LABELS = {
     toggleWindow: '显示 / 隐藏窗口',
@@ -184,6 +199,7 @@
     if (tab === 'settings') {
       refreshPerms();
       refreshMics();
+      refreshAsrMetrics();
     }
     if (tab === 'prompter') layoutPrompter();
     if (tab === 'history') showHistoryList();
@@ -231,7 +247,7 @@
       stream,
       sensitivity: S.vadSensitivity,
       maxSilenceMs: S.pauseMs,
-      earlyMs: who === 'them' && !listeningRealtime() ? EARLY_MS : 0, // 只为了更快回答对方，自己的话不用提前传
+      earlyMs: (who === 'them' || streamingProvider()) && !listeningRealtime() && !listeningLocalStream() ? EARLY_MS : 0, // 对方一停顿就先转写；本地流式也给自己做提前转写
       onEarly,
       onAudio: (samples) => pushLive(who, samples),
       onSegment,
@@ -253,7 +269,7 @@
     }
     if (state.captures[who]) state.captures[who].stop();
     state.captures[who] = cap;
-    if (listeningRealtime()) openLive(who);
+    if (listeningRealtime() || listeningLocalStream()) openLive(who);
     return true;
   }
 
@@ -280,8 +296,8 @@
 
   // 监听中改这些不会马上生效，要重新开始监听
   function listenSettings() {
-    const { captureMic, captureSystem, micDeviceId, asrProvider } = S;
-    return { captureMic, captureSystem, micDeviceId, asrProvider };
+    const { captureMic, captureSystem, micDeviceId, asrProvider, asrStreamUrl, asrMode } = S;
+    return { captureMic, captureSystem, micDeviceId, asrProvider, asrStreamUrl, asrMode };
   }
 
   const listeningRealtime = () => state.listenSources.asrProvider === 'realtime';
@@ -301,8 +317,15 @@
     const stale = () => gen !== state.listenGen;
     state.starting = true;
     state.listening = true;
+    state.localStreamDown = false;
+    state.streamDegraded = false;
+    for (const who of ['them', 'me']) {
+      partial[who].failures = 0;
+      partial[who].cancel = null;
+    }
     state.listenSources = listenSettings();
     updateListenUI();
+    startPartialLoop();
     const errors = [];
     const notes = [];
 
@@ -335,7 +358,11 @@
     if (stale()) return;
 
     state.starting = false;
-    if (!Object.keys(state.captures).length) state.listening = false;
+    if (!Object.keys(state.captures).length) {
+      state.listening = false;
+      stopPartialLoop();
+      for (const who of ['them', 'me']) resetPartial(who);
+    }
     updateListenUI();
     if (errors.length) showStatus(errors.join('；'), 'error');
     else if (notes.length) showStatus(notes.join('；'), 'info');
@@ -359,8 +386,10 @@
   function stopListening() {
     state.listenGen++;
     state.starting = false;
+    stopPartialLoop();
     for (const cap of Object.values(state.captures)) cap.stop();
     state.captures = {};
+    for (const who of ['them', 'me']) resetPartial(who);
     for (const who of Object.keys(live)) closeLive(who);
     state.listening = false;
     clearTimeout(state.autoTimer);
@@ -393,9 +422,187 @@
     return S.asrProvider === 'realtime';
   }
 
+  // 只对本地 OpenAI 兼容服务做额外快照和流式请求，避免给云端 ASR 增加调用次数。
+  function isLocalOpenAi(provider) {
+    if (provider !== 'openai') return false;
+    try {
+      const host = new URL(String(S.asrBaseUrl || '').trim()).hostname;
+      return host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function streamingProvider() {
+    const provider = (state.listenSources && state.listenSources.asrProvider) || S.asrProvider;
+    return isLocalOpenAi(provider);
+  }
+
+  function currentMode() {
+    const name = (state.listenSources && state.listenSources.asrMode) || S.asrMode;
+    return AsrModes
+      ? AsrModes.getMode(name)
+      : { partialIntervalMs: 700, partialTailMs: 12000, partialMinMs: 450, partialTimeoutMs: 8000, streamPartialMs: 800, streamMaxTailMs: 12000 };
+  }
+
+  function localStreamUrl() {
+    const raw = String((state.listenSources && state.listenSources.asrStreamUrl) || S.asrStreamUrl || '').trim();
+    return raw && !validateAsrStreamUrl(raw) ? raw : '';
+  }
+
+  function listeningLocalStream() {
+    return Boolean(state.listenSources && state.listenSources.asrProvider === 'openai' && !state.localStreamDown && localStreamUrl());
+  }
+
   // provider：用哪家转写。监听和跟随途中改设置，要到重新开始才换
   const callTranscribe = (wav, provider) =>
     window.qc.transcribe(wav, provider).catch((err) => ({ ok: false, error: String(err && err.message ? err.message : err) }));
+
+  let transcribeSeq = 0;
+
+  const callTranscribeStream = (wav, provider, onDelta, opts) => {
+    if (!window.qc.transcribeStream) return callTranscribe(wav, provider);
+    const id = 'r' + ++transcribeSeq;
+    const raw = window.qc.transcribeStream(wav, provider, onDelta, opts, id);
+    const p = raw.catch((err) => ({ ok: false, error: String(err && err.message ? err.message : err) }));
+    p.cancel = () => {
+      try {
+        if (typeof raw.cancel === 'function') raw.cancel();
+        else if (typeof window.qc.cancelTranscribeStream === 'function') window.qc.cancelTranscribeStream(id);
+      } catch (_) {
+        /* ignore */
+      }
+    };
+    return p;
+  };
+
+  function updatePartialLine(who, text, startedAt) {
+    const p = partial[who];
+    if (!p || !text) return;
+    let line = p.line;
+    if (!line || !line.provisional || !state.lines.includes(line)) {
+      line = {
+        id: ++lineSeq,
+        who,
+        ts: startedAt || Date.now(),
+        durationMs: 0,
+        text: '',
+        partial: mergePartialText('', text),
+        pending: true,
+        failed: false,
+        question: false,
+        wav: null,
+        provisional: true,
+        session: state.session,
+        createdAt: Date.now(),
+      };
+      state.lines.push(line);
+      p.line = line;
+    } else {
+      line.partial = mergePartialText(line.partial, text);
+      line.createdAt = Date.now();
+      if (startedAt && startedAt < line.ts) line.ts = startedAt;
+    }
+    scheduleRenderTranscript();
+  }
+
+  function resetPartial(who, removeLine = true) {
+    const p = partial[who];
+    if (!p) return;
+    p.token++;
+    p.busy = false;
+    p.lastAt = 0;
+    if (p.cancel) {
+      try {
+        p.cancel();
+      } catch (_) {
+        /* ignore */
+      }
+      p.cancel = null;
+    }
+    const line = p.line;
+    p.line = null;
+    if (removeLine && line && line.provisional) {
+      state.lines = state.lines.filter((l) => l !== line);
+      renderTranscript();
+    }
+  }
+
+  function stopPartialLoop() {
+    clearInterval(partialTimer);
+    partialTimer = null;
+  }
+
+  function tickPartial() {
+    if (!state.listening || !streamingProvider() || listeningLocalStream() || state.streamDegraded) return;
+    const provider = state.listenSources.asrProvider;
+    const cfg = currentMode();
+    const minSamples = Math.round((16000 * cfg.partialMinMs) / 1000);
+    for (const who of ['them', 'me']) {
+      const p = partial[who];
+      const cap = state.captures[who];
+      if (!p || !cap) {
+        resetPartial(who);
+        continue;
+      }
+      if (!cap.isSpeaking()) {
+        if (p.line) resetPartial(who);
+        p.lastAt = 0;
+        continue;
+      }
+      if (p.busy) continue;
+      const now = Date.now();
+      if (p.lastAt && now - p.lastAt < cfg.partialIntervalMs) continue;
+      const samples = typeof cap.tail === 'function' ? cap.tail(cfg.partialTailMs) : null;
+      if (!samples || samples.length < minSamples) continue;
+      const token = ++p.token;
+      const startedAt = Date.now() - Math.round(samples.length / 16);
+      p.busy = true;
+      p.lastAt = now;
+      const wav = toWav(samples, 16000);
+      const req = callTranscribeStream(
+        wav,
+        provider,
+        (_delta, full) => {
+          if (token !== p.token || !state.listening || state.captures[who] !== cap) return;
+          const text = cleanTranscript(full || '');
+          if (text) updatePartialLine(who, text, startedAt);
+        },
+        { attempts: 1, timeoutMs: cfg.partialTimeoutMs, totalMs: cfg.partialTimeoutMs }
+      );
+      p.cancel = typeof req.cancel === 'function' ? req.cancel : null;
+      const finish = () => {
+        if (token === p.token) {
+          p.busy = false;
+          p.cancel = null;
+        }
+      };
+      req.then(
+        (res) => {
+          finish();
+          if (token !== p.token || !state.listening || state.captures[who] !== cap) return;
+          if (res && res.ok) {
+            p.failures = 0;
+            const text = cleanTranscript(res.text || '');
+            if (text) updatePartialLine(who, text, startedAt);
+          } else if (res && !res.ok) {
+            p.failures++;
+            if (p.failures >= 3) {
+              state.streamDegraded = true;
+              stopPartialLoop();
+              showStatus('流式转写暂时不可用，已切换为整句转写', 'info');
+            }
+          }
+        },
+        () => finish()
+      );
+    }
+  }
+
+  function startPartialLoop() {
+    if (partialTimer || !streamingProvider() || listeningLocalStream() || state.streamDegraded) return;
+    partialTimer = setInterval(tickPartial, PARTIAL_TICK_MS);
+  }
 
   function toWav(samples, sampleRate) {
     return new Uint8Array(encodeWav(samples, sampleRate));
@@ -403,26 +610,74 @@
 
   // 停顿刚开始：先把这句送去转写。对方接着说的话，编号对不上，这个结果就不用了
   function onEarly(who, snap) {
-    early[who] = { token: snap.token, result: callTranscribe(toWav(snap.samples, snap.sampleRate), state.listenSources.asrProvider) };
+    const provider = state.listenSources.asrProvider;
+    const result = callTranscribe(toWav(snap.samples, snap.sampleRate), provider);
+    early[who] = { token: snap.token, result };
+    // 本地流式：提前转写的结果也先显示成临时文字，不用等最终断句。
+    if (streamingProvider()) {
+      result.then((res) => {
+        const ahead = early[who];
+        if (!res || !res.ok || !ahead || ahead.token !== snap.token) return;
+        const cap = state.captures[who];
+        if (!state.listening || !cap || !cap.isSpeaking()) return;
+        const text = cleanTranscript(res.text || '');
+        if (text) updatePartialLine(who, text, Date.now() - Math.round(snap.samples.length / 16));
+      });
+    }
   }
 
   function onSegment(who, seg) {
-    if (listeningRealtime()) return; // 由实时转写断句
+    if (listeningRealtime() || listeningLocalStream()) return; // 由实时/本地流式转写断句
     const ahead = early[who];
     delete early[who];
-    const line = {
-      id: ++lineSeq,
-      who,
-      ts: Date.now() - (seg.lagMs || 0) - seg.durationMs, // 这句开始说的时间
-      durationMs: seg.durationMs,
-      text: '',
-      pending: true,
-      failed: false,
-      question: false,
-      provider: state.listenSources.asrProvider,
-      wav: toWav(seg.samples, seg.sampleRate), // 转写成功后释放，失败时留着重试
-    };
-    addLine(line);
+    const p = partial[who];
+    const provisional = p && p.line && p.line.provisional && state.lines.includes(p.line) ? p.line : null;
+    if (p) {
+      p.token++;
+      p.busy = false;
+      p.lastAt = 0;
+      if (p.cancel) {
+        try {
+          p.cancel();
+        } catch (_) {
+          /* ignore */
+        }
+        p.cancel = null;
+      }
+      p.line = null;
+    }
+    let line;
+    if (provisional) {
+      // 复用正在显示的临时行，避免同一句话出现两行；保留 partial 直到最终结果回来。
+      line = provisional;
+      line.provisional = false;
+      line.pending = true;
+      line.failed = false;
+      line.question = false;
+      line.text = '';
+      line.wav = toWav(seg.samples, seg.sampleRate);
+      line.ts = Date.now() - (seg.lagMs || 0) - seg.durationMs;
+      line.durationMs = seg.durationMs;
+      line.provider = state.listenSources.asrProvider;
+      line.session = state.session;
+      line.createdAt = Date.now();
+      if (!line.session.lines.includes(line)) line.session.lines.push(line);
+    } else {
+      line = {
+        id: ++lineSeq,
+        who,
+        ts: Date.now() - (seg.lagMs || 0) - seg.durationMs, // 这句开始说的时间
+        durationMs: seg.durationMs,
+        text: '',
+        pending: true,
+        failed: false,
+        question: false,
+        provider: state.listenSources.asrProvider,
+        wav: toWav(seg.samples, seg.sampleRate), // 转写成功后释放，失败时留着重试
+      };
+      addLine(line);
+    }
+    renderTranscript();
     transcribeLine(line, ahead && seg.earlyToken && ahead.token === seg.earlyToken ? { result: ahead.result } : {});
   }
 
@@ -447,7 +702,21 @@
     renderTranscript();
     // 重试是用户改好设置后点的，用现在选的；实时转写不能补转整句，仍用原来的
     const provider = retrying && !isRealtime() ? S.asrProvider : line.provider;
-    const res = await (result || callTranscribe(line.wav, provider));
+    let res;
+    if (result) {
+      res = await result;
+    } else if (isLocalOpenAi(provider) && window.qc.transcribeStream) {
+      res = await callTranscribeStream(line.wav, provider, (_delta, full) => {
+        if (!state.lines.includes(line) || !line.pending) return;
+        const text = cleanTranscript(full || '');
+        if (!text) return;
+        line.partial = mergePartialText(line.partial, text);
+        line.createdAt = Date.now();
+        scheduleRenderTranscript();
+      });
+    } else {
+      res = await callTranscribe(line.wav, provider);
+    }
     if (res && res.ok) hideStatusIf(asrError); // 转写恢复了
     if (!state.lines.includes(line)) {
       // 等待期间被清空了：界面上不再出现，但仍补进它那一场的记录
@@ -458,6 +727,7 @@
     if (!res || !res.ok) {
       line.pending = false;
       line.failed = true;
+      line.partial = '';
       line.error = (res && res.error) || '转写失败';
       const kept = state.lines.filter((l) => l.failed && l.wav);
       for (const l of kept.slice(0, -MAX_FAILED_AUDIO)) l.wav = null;
@@ -472,6 +742,7 @@
 
   function settleCleared(line, text) {
     line.text = cleanTranscript(text);
+    line.partial = '';
     const { session } = line;
     const echo = line.who === 'me' && session.lines.some((l) => l.who === 'them' && isReady(l) && isEcho(line, l));
     if (isNoise(line.text) || echo) return;
@@ -482,6 +753,8 @@
   // 一句话的文字确定了：过滤、去回声、判断是不是提问
   function settleLine(line, text, retrying = false) {
     line.text = cleanTranscript(text);
+    line.partial = '';
+    line.provisional = false;
     if (isNoise(line.text) || (line.who === 'me' && isEchoOfThem(line))) return removeLine(line);
     line.pending = false;
     line.resolvedAt = Date.now();
@@ -507,9 +780,17 @@
   const reconnecting = new Set(); // 正在重连的声道
   let reconnectNotice = '';
 
+  function pushStream(ch, samples, voiced) {
+    if (!ch || !ch.id) return;
+    if (ch.kind === 'local') window.qc.localStreamPush(ch.id, samples, voiced);
+    else window.qc.asrStreamPush(ch.id, samples, voiced);
+  }
+
   // prev：断掉的那条通道，没转完的声音和半句话接着用
   async function openLive(who, prev) {
+    const local = listeningLocalStream();
     const ch = {
+      kind: local ? 'local' : 'realtime',
       id: null,
       startedAt: 0, // 送给这条连接的第一段声音是什么时候的
       openedAt: 0,
@@ -522,15 +803,36 @@
       error: '',
     };
     live[who] = ch;
-    const res = await window.qc.asrStreamStart(who, { watch: !ch.stalled });
+    let res;
+    if (local) {
+      const modeName = (state.listenSources && state.listenSources.asrMode) || S.asrMode;
+      res =
+        typeof window.qc.localStreamStart === 'function'
+          ? await window.qc.localStreamStart(who, { mode: modeName, pauseMs: S.pauseMs, sensitivity: S.vadSensitivity })
+          : { ok: false, error: '当前版本不支持本地流式' };
+    } else {
+      res = await window.qc.asrStreamStart(who, { watch: !ch.stalled });
+    }
     if (live[who] !== ch) {
-      if (res.ok) window.qc.asrStreamStop(res.id);
+      if (res && res.ok) {
+        if (local) window.qc.localStreamStop(res.id);
+        else window.qc.asrStreamStop(res.id);
+      }
       return;
     }
-    if (!res.ok) return giveUpLive(who, ch, res.error);
+    if (!res || !res.ok) {
+      if (local) {
+        state.localStreamDown = true;
+        delete live[who];
+        startPartialLoop();
+        showStatus(`本地流式连接失败，已切换整句转写${res && res.error ? '：' + res.error : ''}`, 'info');
+        return;
+      }
+      return giveUpLive(who, ch, (res && res.error) || '实时转写连接失败');
+    }
     ch.id = res.id;
     if (ch.audio.length) ch.startedAt = ch.audio[0].at;
-    for (const a of ch.audio) window.qc.asrStreamPush(ch.id, a.samples, false);
+    for (const a of ch.audio) pushStream(ch, a.samples, false);
   }
 
   function giveUpLive(who, ch, message) {
@@ -555,7 +857,7 @@
     if (!ch.id) return; // 还没连上，连上后一起补传
     if (!ch.startedAt) ch.startedAt = at;
     const cap = state.captures[who];
-    window.qc.asrStreamPush(ch.id, samples, Boolean(cap && cap.isSpeaking()));
+    pushStream(ch, samples, Boolean(cap && cap.isSpeaking()));
   }
 
   const closing = new Map(); // 正在收尾的通道，按编号存：这时可能已经重新开始监听了
@@ -570,7 +872,8 @@
     if (!ch.id) return dropLiveLine(ch); // 还没连上，openLive 发现换了通道会自己关掉
     ch.closed = true;
     closing.set(ch.id, ch);
-    window.qc.asrStreamStop(ch.id);
+    if (ch.kind === 'local') window.qc.localStreamStop(ch.id);
+    else window.qc.asrStreamStop(ch.id);
   }
 
   function onAsrEvent(ev) {
@@ -583,7 +886,7 @@
       reconnecting.delete(ev.who);
       if (!reconnecting.size) hideStatusIf(reconnectNotice);
     } else if (ev.type === 'error') {
-      ch.error = ev.message;
+      if (!ev.recoverable) ch.error = ev.message;
       if (ev.stalled) ch.stalled = true;
     } else if (ev.type === 'closed') onLiveClosed(ev.who, ch, ev.id);
   }
@@ -591,6 +894,15 @@
   function onLiveClosed(who, ch, id) {
     closing.delete(id);
     if (ch.closed || live[who] !== ch) return dropLiveLine(ch);
+    if (ch.kind === 'local') {
+      // 本地流式连接失败：退回整句转写，不无限重连
+      state.localStreamDown = true;
+      delete live[who];
+      dropLiveLine(ch);
+      startPartialLoop();
+      showStatus(ch.error || '本地流式连接断开，已切换整句转写', 'info');
+      return;
+    }
     ch.id = null;
     if (ch.openedAt && Date.now() - ch.openedAt > STABLE_MS) ch.retries = 0;
     const why = ch.error || '实时转写断开了';
@@ -612,7 +924,7 @@
     }
     // 接过来的半句话，新连接没听出内容时保留原来的文字
     const text = ev.text.trim() || (ch.line === ch.carried ? ch.line.partial : '');
-    ch.line.partial = text;
+    ch.line.partial = ev.final ? text : mergePartialText(ch.line.partial, text);
     ch.line.createdAt = Date.now(); // 还在出字，不算"转写太久没回来"
     if (!ev.final) return renderTranscript();
     const endAt = ev.endMs ? ch.startedAt + ev.endMs : Date.now() - S.pauseMs; // 停顿这么久才会断句
@@ -667,7 +979,19 @@
     return `<button class="retry" data-retry="${l.id}" title="${esc(l.error)}">转写失败，点击重试</button>`;
   }
 
+  function scheduleRenderTranscript() {
+    if (renderTimer) return;
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+      renderTranscript();
+    }, 30);
+  }
+
   function renderTranscript() {
+    if (renderTimer) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
     const body = $('transcriptBody');
     if (!state.lines.length) {
       body.innerHTML = '<div class="empty-hint small">实时转写会显示在这里</div>';
@@ -675,7 +999,7 @@
     }
     body.innerHTML = state.lines
       .map((l) => {
-        const cls = ['line', l.who, l.pending ? 'pending' : '', l.question ? 'question' : ''].join(' ');
+        const cls = ['line', l.who, l.pending ? 'pending' : '', l.provisional ? 'provisional' : '', l.question ? 'question' : ''].join(' ');
         return `<div class="${cls}"><span class="t">${clock(l.ts)}</span><span class="who">${l.who === 'them' ? '对方' : '我'}</span><span class="txt">${lineText(l)}</span></div>`;
       })
       .join('');
@@ -709,7 +1033,7 @@
 
   function pendingThemLines() {
     const now = Date.now();
-    return state.lines.filter((l) => l.who === 'them' && l.pending && now - l.createdAt < PENDING_STALE_MS);
+    return state.lines.filter((l) => l.who === 'them' && l.pending && !l.provisional && now - l.createdAt < PENDING_STALE_MS);
   }
 
   function scheduleAuto(delay = AUTO_DELAY_MS) {
@@ -1821,6 +2145,7 @@
 
   function endSession() {
     saveSessionNow();
+    for (const who of ['them', 'me']) resetPartial(who);
     newSession();
   }
 
@@ -1964,6 +2289,11 @@
     if ('pauseMs' in patch) {
       for (const cap of Object.values(state.captures)) cap.setMaxSilence(S.pauseMs);
     }
+    if (('vadSensitivity' in patch || 'pauseMs' in patch) && typeof window.qc.localStreamConfig === 'function') {
+      for (const ch of Object.values(live)) {
+        if (ch && ch.kind === 'local' && ch.id) window.qc.localStreamConfig(ch.id, { pauseMs: S.pauseMs, sensitivity: S.vadSensitivity });
+      }
+    }
     if (!missingKeys().length) hideStatusIf(keyNotice);
     // 和本次监听开始时的声音来源对比
     const src = state.listenSources;
@@ -2022,6 +2352,18 @@
     }
     select.innerHTML = opts.join('');
     select.value = [...select.options].some((o) => o.value === current) ? current : 'default';
+  }
+
+  async function refreshAsrMetrics() {
+    const el = $('asrMetricsHint');
+    if (!el || !window.qc.getAsrMetrics) return;
+    try {
+      const m = await window.qc.getAsrMetrics();
+      const mode = currentMode();
+      el.textContent = `转写模式：${mode.label || mode.name} · 请求 ${m.requests} · 成功 ${m.ok} · 失败 ${m.errors} · 取消 ${m.cancelled} · 降级 ${m.fallbacks} · p95 ${m.p95Ms}ms`;
+    } catch (_) {
+      /* ignore */
+    }
   }
 
   async function runTest(btnId, resultId, fn) {

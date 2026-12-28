@@ -337,6 +337,7 @@ kbd {
 .line .txt { color: var(--text-2); word-break: break-word; }
 .line.them .txt { color: var(--text); }
 .line.pending .txt { color: var(--text-3); }
+.line.provisional .txt { color: var(--text-2); }
 .line .retry { border: 0; background: none; padding: 0; color: var(--danger); cursor: pointer; text-align: left; text-decoration: underline; text-underline-offset: 3px; }
 .line .retry:hover { color: var(--retry-hover); }
 .line.question .txt { text-decoration: underline; text-decoration-color: var(--them-soft); text-underline-offset: 3px; }

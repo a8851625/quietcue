@@ -31,10 +31,11 @@ function setupPage() {
   const shortcuts = { ask: 'CommandOrControl+Shift+Enter' };
   const settings = {
     deepseekKey: 'test-key', asrProvider: 'deepseek', asrKey: '', captureSystem: true, captureMic: true, micDeviceId: 'default',
-    vadSensitivity: 0.5, pauseMs: 700, autoAnswer: true, context: '', opacity: 0.94, fontSize: 15, theme: 'dark', contentProtection: true, saveSessions: true, rtUrl: 'wss://x', rtKey: 'k',
+    vadSensitivity: 0.5, pauseMs: 700, autoAnswer: true, context: '', opacity: 0.94, fontSize: 15, theme: 'dark', contentProtection: true, saveSessions: true, rtUrl: 'wss://x', rtKey: 'k', asrBaseUrl: '', asrKey: '',
+    asrMode: 'balanced', asrStreamUrl: '', asrFallback: '',
     prompterText: '', prompterSpeed: 30, prompterFontSize: 28, onboarded: true, platform: 'darwin', shortcuts, defaultShortcuts: shortcuts,
   };
-  const T = { asks: [], cancels: [], transcribes: [], caps: {}, sendAi: null, sendAsr: null, saves: [], streams: [], streamOpts: [], pushed: [], stopped: [] };
+  const T = { asks: [], cancels: [], transcribes: [], transcribeStreams: [], caps: {}, sendAi: null, sendAsr: null, saves: [], streams: [], streamOpts: [], pushed: [], stopped: [], localStreams: [], localStreamOpts: [], localPushed: [], localStopped: [] };
   window.T = T;
   const $ = (id) => document.getElementById(id);
 
@@ -52,6 +53,26 @@ function setupPage() {
     },
     getState: async () => ({ clickThrough: false, shortcutErrors: {} }),
     transcribe: (_wav, provider) => new Promise((resolve) => T.transcribes.push({ provider, ok: (text) => resolve({ ok: true, text }), fail: (error) => resolve({ ok: false, error }) })),
+    transcribeStream: (_wav, provider, onDelta, opts) => {
+      let resolve;
+      const p = new Promise((r) => {
+        resolve = r;
+      });
+      const entry = {
+        provider,
+        opts,
+        ok: (text) => resolve({ ok: true, text }),
+        fail: (error) => resolve({ ok: false, error }),
+        delta: (delta, full = delta) => onDelta(delta, full),
+        cancel: () => {
+          entry.cancelled = true;
+          resolve({ ok: false, error: '已取消' });
+        },
+      };
+      T.transcribeStreams.push(entry);
+      p.cancel = entry.cancel;
+      return p;
+    },
     ask: async (payload) => {
       // 和主进程一样：发起新请求时中断其他进行中的，keepId 除外；已经结束的收到 cancelled 会被页面忽略
       const others = T.asks.filter((x) => x.id !== payload.keepId);
@@ -70,6 +91,10 @@ function setupPage() {
     asrStreamStart: async (who, opts) => (T.streamOpts.push(opts), { ok: true, id: T.streams.push(who) }),
     asrStreamPush: (id, samples, voiced) => T.pushed.push({ id, tag: samples[0], voiced }),
     asrStreamStop: async (id) => void T.stopped.push(id),
+    localStreamStart: async (who, opts) => (T.localStreamOpts.push(opts), { ok: true, id: T.localStreams.push(who) }),
+    localStreamPush: (id, samples, voiced) => T.localPushed.push({ id, tag: samples[0], voiced }),
+    localStreamStop: async (id) => void T.localStopped.push(id),
+    getAsrMetrics: async () => ({ requests: 0, ok: 0, errors: 0, cancelled: 0, partialEvents: 0, finalEvents: 0, fallbacks: 0, wsConnects: 0, wsErrors: 0, p95Ms: 0 }),
     saveSession: async (record) => void T.saves.push(record),
     saveSessionSync: () => {},
     listSessions: async () => [],
@@ -107,6 +132,9 @@ function setupPage() {
         }
         setMaxSilence(v) {
           this.calls.push(['pause', v]);
+        }
+        tail() {
+          return this.samples || new Float32Array(16000);
         }
       },
     };
@@ -728,6 +756,84 @@ const CASES = {
     T.check('换条连接接着跟，不中途停下', T.streams.join() === 'follow,follow' && T.streamOpts[1].watch === false && $('btnPrompterPlay').textContent === '暂停', [T.streams, T.streamOpts]);
     T.sendAsr({ id: 2, who: 'follow', type: 'error', message: '实时转写连接断开了' });
     T.check('真的断了才停下并说明原因', $('btnPrompterPlay').textContent !== '暂停' && T.status().includes('断开'), T.status());
+  },
+
+  '本地流式：临时文字先出现，最终结果替换': async () => {
+    const $ = (id) => document.getElementById(id);
+    const setField = (name, value) => {
+      const el = $('settingsForm').elements[name];
+      el.value = value;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    setField('asrProvider', 'openai');
+    setField('asrBaseUrl', 'http://127.0.0.1:8000/v1');
+    setField('asrKey', 'local');
+    await T.wait(600);
+    await T.listen();
+    T.check('本地服务给自己和对方都开提前转写', T.caps.me.opts.earlyMs > 0 && T.caps.them.opts.earlyMs > 0, [T.caps.them.opts.earlyMs, T.caps.me.opts.earlyMs, T.settings().asrProvider]);
+    const me = T.caps.me;
+    me.speaking = true;
+    me.samples = new Float32Array(16000);
+    await T.wait(350);
+    const first = T.transcribeStreams.at(-1);
+    T.check('说话中会发出流式转写请求', Boolean(first), T.transcribeStreams.length);
+    first.delta('你', '你');
+    first.delta('好世界', '你好世界');
+    await T.wait(50);
+    T.check('临时文字边说边出现', $('transcriptBody').textContent.includes('你好世界') && document.querySelector('.line.provisional') !== null, $('transcriptBody').textContent);
+    me.opts.onSegment('me', { samples: new Float32Array(1600), sampleRate: 16000, durationMs: 1000, lagMs: 500 });
+    T.check('断句时取消旧的临时请求', first.cancelled === true, first.cancelled);
+    const finalReq = T.transcribeStreams.at(-1);
+    T.check('最终断句复用临时行并请求流式结果', Boolean(finalReq) && document.querySelectorAll('.line').length === 1, document.querySelectorAll('.line').length);
+    finalReq.delta('你好世界', '你好世界');
+    finalReq.ok('你好世界。');
+    await T.wait(80);
+    T.check('最终结果替换临时文字且没有重复行', $('transcriptBody').textContent.includes('你好世界。') && document.querySelectorAll('.line').length === 1 && document.querySelector('.line.provisional') === null, $('transcriptBody').textContent);
+    $('btnListen').click();
+    await T.wait(50);
+  },
+
+  '本地流式 WebSocket：持续推 PCM，partial 后 final，断开回退': async () => {
+    const $ = (id) => document.getElementById(id);
+    const setField = (name, value) => {
+      const el = $('settingsForm').elements[name];
+      el.value = value;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+    setField('asrProvider', 'openai');
+    setField('asrBaseUrl', 'http://127.0.0.1:8000/v1');
+    setField('asrKey', 'local');
+    setField('asrStreamUrl', 'ws://127.0.0.1:8041/v1/asr/stream');
+    await T.wait(600);
+    await T.listen();
+    const themId = T.localStreams.indexOf('them') + 1;
+    T.check('监听时建立本地流式通道', themId > 0 && T.localStreams.includes('me'), T.localStreams);
+    const samples = new Float32Array(1600);
+    samples[0] = 7;
+    T.caps.them.opts.onAudio(samples);
+    T.check('声音直接推给本地流式通道', T.localPushed.some((p) => p.id === themId && p.tag === 7), T.localPushed);
+    T.sendAsr({ id: themId, who: 'them', type: 'started' });
+    T.sendAsr({ id: themId, who: 'them', type: 'text', text: '你好', final: false, beginMs: 0, endMs: 500 });
+    T.check('partial 实时显示临时文字', document.querySelector('.line.them.pending .txt')?.textContent === '你好', $('transcriptBody').textContent);
+    T.sendAsr({ id: themId, who: 'them', type: 'text', text: '你好世界。', final: true, beginMs: 0, endMs: 900 });
+    T.check('final 落成最终行', $('transcriptBody').textContent.includes('你好世界。') && !document.querySelector('.line.them.pending'), $('transcriptBody').textContent);
+    $('btnListen').click();
+    await T.wait(30);
+    T.check('停止监听时关闭本地流式通道', T.localStopped.includes(themId), T.localStopped);
+    await T.listen();
+    const id2 = T.localStreams.indexOf('them', T.localStreams.indexOf('them') + 1) + 1;
+    T.sendAsr({ id: id2, who: 'them', type: 'started' });
+    T.sendAsr({ id: id2, who: 'them', type: 'closed' });
+    await T.wait(50);
+    T.check('本地流式断开后提示并切换整句转写', T.status().includes('切换整句转写'), T.status());
+    T.caps.them.opts.onSegment('them', { samples: new Float32Array(1600), sampleRate: 16000, durationMs: 1000, lagMs: 500 });
+    const req = T.transcribeStreams.at(-1);
+    T.check('回退后整句走兼容接口流式请求', Boolean(req), T.transcribeStreams.length);
+    req.ok('回退后还能转写');
+    await T.wait(50);
+    T.check('回退后的最终结果进入转写区', $('transcriptBody').textContent.includes('回退后还能转写'), $('transcriptBody').textContent);
+    $('btnListen').click();
+    await T.wait(30);
   },
 
   '对方还在说话时截图提问': async () => {

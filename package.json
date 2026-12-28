@@ -9,6 +9,8 @@
     "start": "electron .",
     "test": "node --test test/*.test.js",
     "test:e2e": "node test/e2e-features.js",
+    "asr:server": "node scripts/asr-stream-server.js",
+    "benchmark:asr": "node scripts/asr-benchmark.js",
     "icons": "node scripts/make-icons.js",
     "dist:mac": "electron-builder --mac --arm64",
     "dist:mac:x64": "electron-builder --mac --x64",
@@ -40,6 +42,7 @@
     },
     "files": [
       "src/**/*",
+      "scripts/asr-stream-server.js",
       "assets/tray*.png",
       "package.json",
       "!**/*.{map,d.ts,d.mts,md}",
@@ -99,6 +102,7 @@
   "dependencies": {
     "electron-updater": "^6.8.11",
     "mammoth": "1.13.1",
-    "pdfjs-dist": "6.5.438"
+    "pdfjs-dist": "6.5.438",
+    "ws": "^8.18.0"
   }
 }

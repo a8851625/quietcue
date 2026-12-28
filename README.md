@@ -136,6 +136,37 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 ---
 
+## 转写加速与本地流式
+
+设置 → 语音转写里新增了几个生产可用的选项：
+
+- **转写模式**：`低延迟` / `均衡` / `高准确`，控制临时文字刷新频率和上下文长度。
+- **失败时自动改用**：主转写服务失败时，可以自动降级到 DeepSeek 语音识别或 OpenAI 兼容接口。
+- **本地流式地址（可选）**：例如 `ws://127.0.0.1:8041/v1/asr/stream`。填了以后会优先走持续 PCM 音频流，连接失败自动退回普通 OpenAI 兼容接口。
+
+本地流式服务可以单独启动：
+
+```bash
+QWEN_API_KEY=你的本机key npm run asr:server
+# 或指定参数
+node scripts/asr-stream-server.js --host 127.0.0.1 --port 8041 \
+  --qwen-url http://127.0.0.1:8000/v1/audio/transcriptions \
+  --api-key 你的本机key
+```
+
+在设置里把本地流式地址填成 `ws://127.0.0.1:8041/v1/asr/stream` 即可。对于本机地址，主进程也会在开始监听时自动拉起内嵌的流式服务（端口被外部服务占用时直接连接已有服务）。
+
+本地流式服务的协议是持续音频流：客户端发送 `start` 后持续发送 16k 单声道 PCM16，服务端返回 `partial` / `final` / `error` / `closed`。当前桥接后端仍使用本地 Qwen3-ASR 的 HTTP 接口做滑动窗口断句；以后换成 FunASR / sherpa 等真正流式模型时，只需要替换 `src/lib/local-asr-bridge.js` 这一层。
+
+转写基准（延迟、RTF、CER）：
+
+```bash
+npm run benchmark:asr -- --url http://127.0.0.1:8000/v1/audio/transcriptions \
+  --key 你的本机key --files a.wav,b.wav --runs 3 --stream --reference "参考文字"
+```
+
+---
+
 ## 常见问题
 
 **"我"那一行出现了对方说的话**：你在用外放，麦克风把对方的声音也录进去了。程序会自动去掉重复的内容，但很短的话（比如"可以吗"）识别结果差一个字时可能去不掉，戴耳机效果最好。
@@ -180,6 +211,8 @@ src/
   lib/                 断句 VAD、WAV 编码、文本处理、SSE 解析、提示词（Node 和页面共用）
                        extract.js：导入文件转文字（txt / md / docx / pdf，只在主进程用）
                        sessions.js 会话记录；profiles.js 多套资料；follow.js 语音跟随定位；asr-stream.js 实时转写；update.js 版本比较
+                       asr-modes.js 转写模式；stable-text.js 临时文字合并；asr-metrics.js 指标；local-asr-stream.js 本地流式客户端
+                       local-asr-bridge.js 本地流式桥；bench.js 基准指标
 test/
   lib.test.js          单元测试
   answer-policy.test.js 回答切换规则的单元测试
@@ -195,6 +228,8 @@ npm test                      # 单元测试
 node test/e2e-answers.js      # 端到端测试：回答切换等界面逻辑（不联网、不用麦克风，约 15 秒）
 node test/e2e-mock.js         # 端到端测试：转写和回答
 node test/e2e-import.js       # 端到端测试：导入背景资料
+npm run asr:server             # 启动本地流式转写服务（可选）
+npm run benchmark:asr          # 转写延迟 / RTF / CER 基准
 npm run test:e2e              # 端到端测试：其余功能，各部分同时跑
 npm run dist:mac              # 打包 macOS（Apple 芯片 arm64）
 npm run dist:mac:x64          # 打包 macOS（Intel x64）

@@ -8,17 +8,39 @@ function subscribe(channel, cb) {
   return () => ipcRenderer.removeListener(channel, handler);
 }
 
+let transcribeSeq = 0;
+
 contextBridge.exposeInMainWorld('qc', {
   getSettings: () => ipcRenderer.invoke('settings:get'),
   setSettings: (patch) => ipcRenderer.invoke('settings:set', patch),
   exportSettings: (opts) => ipcRenderer.invoke('settings:export', opts),
   importSettings: () => ipcRenderer.invoke('settings:import'),
   transcribe: (wavBytes, provider) => ipcRenderer.invoke('asr:transcribe', wavBytes, provider),
+  transcribeStream: (wavBytes, provider, onDelta, opts, requestId) => {
+    const id = requestId != null ? requestId : ++transcribeSeq;
+    const off = subscribe('asr:transcribe-delta', (ev) => {
+      if (!ev || ev.id !== id) return;
+      try {
+        if (typeof onDelta === 'function') onDelta(ev.delta || '', ev.text || '');
+      } catch (_) {
+        /* 渲染层回调异常不影响主进程收尾 */
+      }
+    });
+    return ipcRenderer
+      .invoke('asr:transcribe-stream', id, wavBytes, provider, opts && typeof opts === 'object' ? opts : {})
+      .finally(off);
+  },
+  cancelTranscribeStream: (id) => ipcRenderer.invoke('asr:transcribe-cancel', id),
   ask: (payload) => ipcRenderer.invoke('ai:ask', payload),
   cancelAsk: (id) => ipcRenderer.invoke('ai:cancel', id),
   asrStreamStart: (who, opts) => ipcRenderer.invoke('asr:stream-start', who, opts),
   asrStreamPush: (id, samples, voiced) => ipcRenderer.send('asr:stream-push', id, samples, voiced),
   asrStreamStop: (id) => ipcRenderer.invoke('asr:stream-stop', id),
+  localStreamStart: (who, opts) => ipcRenderer.invoke('asr:local-stream-start', who, opts),
+  localStreamPush: (id, samples, voiced) => ipcRenderer.send('asr:local-stream-push', id, samples, voiced),
+  localStreamConfig: (id, opts) => ipcRenderer.send('asr:local-stream-config', id, opts),
+  localStreamStop: (id) => ipcRenderer.invoke('asr:local-stream-stop', id),
+  getAsrMetrics: () => ipcRenderer.invoke('asr:metrics'),
   saveSession: (session) => ipcRenderer.invoke('sessions:save', session),
   saveSessionSync: (session) => ipcRenderer.sendSync('sessions:save-sync', session),
   listSessions: () => ipcRenderer.invoke('sessions:list'),

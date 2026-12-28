@@ -6,9 +6,19 @@ const RANGES = {
 };
 
 const THEMES = ['dark', 'light', 'auto'];
+const ASR_MODES = ['low', 'balanced', 'accurate'];
+const ASR_FALLBACKS = ['', 'deepseek', 'openai'];
 
 function normalizeTheme(value) {
   return THEMES.includes(value) ? value : 'dark';
+}
+
+function normalizeAsrMode(value) {
+  return ASR_MODES.includes(value) ? value : 'balanced';
+}
+
+function normalizeAsrFallback(value) {
+  return ASR_FALLBACKS.includes(value) ? value : '';
 }
 
 // 有范围限制的数字夹到范围内，其他原样返回
@@ -23,6 +33,8 @@ function normalizeSettings(raw, defaults) {
   const out = { ...defaults, ...src, shortcuts: { ...defaults.shortcuts, ...(typeof src.shortcuts === 'object' ? src.shortcuts : {}) } };
   for (const k of Object.keys(RANGES)) out[k] = clampSetting(k, Number.isFinite(out[k]) ? out[k] : defaults[k]);
   if ('theme' in defaults) out.theme = normalizeTheme(out.theme);
+  if ('asrMode' in defaults) out.asrMode = normalizeAsrMode(out.asrMode);
+  if ('asrFallback' in defaults) out.asrFallback = normalizeAsrFallback(out.asrFallback);
   // 加这个字段之前就填过 Key 的是老用户，不用再走新手引导
   if (typeof src.onboarded !== 'boolean') out.onboarded = Boolean(src.deepseekKey || src.asrKey);
   return out;
@@ -33,4 +45,4 @@ function idsToAbort(activeIds, id, keepId) {
   return [...activeIds].filter((x) => x !== id && !(typeof keepId === 'string' && x === keepId));
 }
 
-module.exports = { clampSetting, normalizeSettings, idsToAbort, normalizeTheme };
+module.exports = { clampSetting, normalizeSettings, idsToAbort, normalizeTheme, normalizeAsrMode, normalizeAsrFallback };
