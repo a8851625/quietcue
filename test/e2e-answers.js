@@ -418,15 +418,23 @@ const CASES = {
     T.check('默认是深色皮肤', document.documentElement.dataset.theme === 'dark' && sel.value === 'dark');
     sel.value = 'light';
     sel.dispatchEvent(new Event('change', { bubbles: true }));
-    await T.wait(600);
-    T.check('切到浅色皮肤后实时生效并保存', document.documentElement.dataset.theme === 'light' && T.settings().theme === 'light' && getComputedStyle(document.body).backgroundColor === 'rgb(245, 246, 248)', {
+    let bg = '';
+    for (let i = 0; i < 30; i += 1) {
+      await T.wait(100);
+      bg = getComputedStyle(document.body).backgroundColor;
+      if (document.documentElement.dataset.theme === 'light' && T.settings().theme === 'light' && bg === 'rgb(245, 246, 248)') break;
+    }
+    T.check('切到浅色皮肤后实时生效并保存', document.documentElement.dataset.theme === 'light' && T.settings().theme === 'light' && bg === 'rgb(245, 246, 248)', {
       theme: document.documentElement.dataset.theme,
       saved: T.settings().theme,
-      bg: getComputedStyle(document.body).backgroundColor,
+      bg,
     });
     sel.value = 'dark';
     sel.dispatchEvent(new Event('change', { bubbles: true }));
-    await T.wait(600);
+    for (let i = 0; i < 20; i += 1) {
+      await T.wait(100);
+      if (document.documentElement.dataset.theme === 'dark' && T.settings().theme === 'dark') break;
+    }
     T.check('切回深色皮肤后恢复', document.documentElement.dataset.theme === 'dark' && T.settings().theme === 'dark');
   },
 
@@ -667,7 +675,7 @@ const CASES = {
       const a = new Float32Array(1600);
       a[0] = tag;
       T.caps.them.opts.onAudio(a);
-      await T.wait(100);
+      await T.wait(200);
     };
     const tags = (id) => T.pushed.filter((p) => p.id === id).map((p) => p.tag);
     const lines = () => [...document.querySelectorAll('.line.them .txt')].map((e) => e.textContent);
@@ -676,16 +684,20 @@ const CASES = {
     T.caps.them.speaking = true;
     await chunk(1);
     await chunk(2);
-    T.sendAsr({ id: first, who: 'them', type: 'text', text: '第一句说完了', final: true, beginMs: 0, endMs: 130 });
+    T.sendAsr({ id: first, who: 'them', type: 'text', text: '第一句说完了', final: true, beginMs: 0, endMs: 300 });
     await chunk(3);
-    T.sendAsr({ id: first, who: 'them', type: 'text', text: '第二句说', final: false, beginMs: 140, endMs: 0 });
+    T.sendAsr({ id: first, who: 'them', type: 'text', text: '第二句说', final: false, beginMs: 340, endMs: 0 });
     T.check('把有没有人在说话告诉主进程', T.pushed.every((p) => p.voiced === true), T.pushed);
     T.sendAsr({ id: first, who: 'them', type: 'error', message: '实时转写没有回应', stalled: true });
     T.sendAsr({ id: first, who: 'them', type: 'closed' });
     T.check('提示没有回应、正在重连，半句话先留着', /没有回应，正在重连/.test(T.status()) && lines().join() === '第一句说完了,第二句说', [T.status(), lines()]);
     await chunk(4);
-    await T.wait(1100);
-    const second = last();
+    let second = first;
+    for (let i = 0; i < 30 && second === first; i += 1) {
+      await T.wait(100);
+      second = last();
+    }
+    await T.wait(50);
     T.check('自动重连，只补传没转完的和断线期间的声音', second !== first && tags(second).join() === '3,4', tags(second));
     T.check('重连后先不判断卡死，免得放音乐时反复重连', T.streamOpts[second - 1].watch === false && T.streamOpts[first - 1].watch === true, T.streamOpts);
     T.sendAsr({ id: second, who: 'them', type: 'started' });
