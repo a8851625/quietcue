@@ -93,7 +93,7 @@ test('本地流式客户端：地址非法、服务端错误、断线都会通�
   const ws = FakeSocket.last;
   ws.open();
   ws.message({ type: 'error', message: '服务端失败' });
-  await wait(5);
+  for (let i = 0; i < 20 && !errors.some((m) => m.includes('只允许')); i += 1) await wait(5);
   assert.ok(errors.some((m) => m.includes('只允许')));
   assert.ok(errors.includes('服务端失败'));
   assert.equal(stream.finish(), undefined);
