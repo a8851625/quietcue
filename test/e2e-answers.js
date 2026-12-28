@@ -15,7 +15,8 @@ function launch() {
   const { spawn } = require('child_process');
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
-  const child = spawn(require('electron'), [__filename], { env, stdio: 'inherit' });
+  const electronArgs = process.env.QC_NO_SANDBOX === '1' ? ['--no-sandbox'] : [];
+  const child = spawn(require('electron'), [...electronArgs, __filename], { env, stdio: 'inherit' });
   child.on('error', (err) => {
     console.error('启动 Electron 失败', err);
     process.exit(1);

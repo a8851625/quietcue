@@ -112,6 +112,7 @@ async function main() {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-e2e-import-ud-'));
   const env = { ...process.env, QC_USER_DATA: userData, QC_DEV: '1', QC_SIZE: '440,760' };
   const args = [`--remote-debugging-port=${PORT}`];
+  if (process.env.QC_NO_SANDBOX === '1') args.push('--no-sandbox');
   const child = EXE
     ? spawn(EXE, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
     : spawn(path.join(ROOT, 'node_modules', '.bin', 'electron'), ['.', ...args], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
