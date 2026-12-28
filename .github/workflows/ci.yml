@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    name: Gate / Unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  e2e-answers:
+    name: Gate / E2E Answers
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node test/e2e-answers.js
+
+  e2e-import:
+    name: Gate / E2E Import
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node test/e2e-import.js
+
+  e2e-mock:
+    name: Gate / E2E Mock ASR
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: node test/e2e-mock.js
+
+  gate-passed:
+    name: Gate / Gate Passed (aggregated)
+    needs: [unit, e2e-answers, e2e-import, e2e-mock]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every gate job to pass
+        env:
+          UNIT: ${{ needs.unit.result }}
+          E2E_ANSWERS: ${{ needs.e2e-answers.result }}
+          E2E_IMPORT: ${{ needs.e2e-import.result }}
+          E2E_MOCK: ${{ needs.e2e-mock.result }}
+        run: |
+          failed=0
+          for item in "unit:$UNIT" "e2e-answers:$E2E_ANSWERS" "e2e-import:$E2E_IMPORT" "e2e-mock:$E2E_MOCK"; do
+            name="${item%%:*}"
+            result="${item##*:}"
+            echo "$name = $result"
+            if [ "$result" != "success" ]; then
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "Gate Passed: FAILED"
+            exit 1
+          fi
+          echo "Gate Passed: SUCCESS"
+
+  delivery-passed:
+    name: Delivery Passed (aggregated)
+    needs: [gate-passed]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require Gate Passed
+        env:
+          GATE_PASSED: ${{ needs.gate-passed.result }}
+        run: |
+          echo "gate-passed = $GATE_PASSED"
+          if [ "$GATE_PASSED" != "success" ]; then
+            echo "Delivery Passed: FAILED"
+            exit 1
+          fi
+          echo "Delivery Passed: SUCCESS"
