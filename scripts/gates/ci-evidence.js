@@ -24,9 +24,7 @@ const PREFIX = 'TEST GATE FAIL';
 const REQUIRED_CHECKS = ['unit', 'e2e-answers', 'e2e-import', 'e2e-mock-asr', 'github-actions'];
 const REQUIRED_CI_JOBS = [
   'Gate / Unit',
-  'Gate / E2E Answers',
-  'Gate / E2E Import',
-  'Gate / E2E Mock ASR',
+  'Gate / E2E',
   'Gate / Gate Passed (aggregated)',
   'Delivery Passed (aggregated)',
 ];

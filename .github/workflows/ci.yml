@@ -28,10 +28,10 @@ jobs:
       - run: npm ci
       - run: npm test
 
-  e2e-answers:
-    name: Gate / E2E Answers
+  e2e:
+    name: Gate / E2E
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -39,49 +39,26 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: node test/e2e-answers.js
-
-  e2e-import:
-    name: Gate / E2E Import
-    runs-on: macos-15
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: node test/e2e-import.js
-
-  e2e-mock:
-    name: Gate / E2E Mock ASR
-    runs-on: macos-15
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: node test/e2e-mock.js
+      - name: E2E Answers
+        run: node test/e2e-answers.js
+      - name: E2E Import
+        run: node test/e2e-import.js
+      - name: E2E Mock ASR
+        run: node test/e2e-mock.js
 
   gate-passed:
     name: Gate / Gate Passed (aggregated)
-    needs: [unit, e2e-answers, e2e-import, e2e-mock]
+    needs: [unit, e2e]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require every gate job to pass
         env:
           UNIT: ${{ needs.unit.result }}
-          E2E_ANSWERS: ${{ needs.e2e-answers.result }}
-          E2E_IMPORT: ${{ needs.e2e-import.result }}
-          E2E_MOCK: ${{ needs.e2e-mock.result }}
+          E2E: ${{ needs.e2e.result }}
         run: |
           failed=0
-          for item in "unit:$UNIT" "e2e-answers:$E2E_ANSWERS" "e2e-import:$E2E_IMPORT" "e2e-mock:$E2E_MOCK"; do
+          for item in "unit:$UNIT" "e2e:$E2E"; do
             name="${item%%:*}"
             result="${item##*:}"
             echo "$name = $result"
