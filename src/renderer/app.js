@@ -1263,8 +1263,12 @@
       if (a.session === state.session) queueSaveSession();
       else saveSession(a.session); // 生成期间已经清空或换了一场
     }
-    if (state.answers[state.answerIdx] === a) queueRenderAnswer();
-    else renderAnswerNav();
+    if (state.answers[state.answerIdx] === a) {
+      // Completion/errors must expose actions immediately, even when a hidden
+      // window delays animation frames. Keep batching active stream updates.
+      if (isActive(a)) queueRenderAnswer();
+      else renderAnswer();
+    } else renderAnswerNav();
     trySwitchToNew();
   }
 

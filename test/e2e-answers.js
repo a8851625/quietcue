@@ -152,6 +152,13 @@ function setupPage() {
   });
 
   T.wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  T.until = async (ready, label) => {
+    const deadline = Date.now() + 5000;
+    while (!ready()) {
+      if (Date.now() >= deadline) throw new Error(`等待状态超时：${label}`);
+      await T.wait(10);
+    }
+  };
   T.settings = () => ({ ...settings });
   T.listen = async () => {
     $('btnListen').click();
@@ -237,15 +244,36 @@ const CASES = {
   },
   '浅色首帧': async () => { T.check('异步设置加载前第一帧已是浅色', T.firstTheme === 'light' && T.firstBackground === 'rgb(245, 246, 248)', { theme: T.firstTheme, bg: T.firstBackground }); },
   '回答改写与迟到取消': async () => {
-    T.type('这条旧问题'); await T.wait(30);
-    const original = T.lastAsk(); T.delta(original, '**原回答**'); T.done(original); await T.wait(60);
-    document.getElementById('btnShortAnswer').click(); document.getElementById('btnShortAnswer').click(); await T.wait(30);
+    T.type('这条旧问题'); await T.until(() => T.asks.length === 1, '原提问发起');
+    const original = T.lastAsk(); T.delta(original, '**原回答**'); T.done(original);
+    await T.until(() => !document.getElementById('btnShortAnswer').disabled && document.getElementById('answerBody').textContent.includes('原回答'), '原回答完成且改写按钮可用');
+    document.getElementById('btnShortAnswer').click(); document.getElementById('btnShortAnswer').click();
+    await T.until(() => T.asks.length >= 2, '改写请求发起');
     const revised = T.lastAsk();
     T.check('连续点击只创建一条改写，使用旧问题', T.asks.length === 2 && revised.action === 'shorter' && revised.extra === '这条旧问题', T.asks);
-    T.delta(revised, '**简答**'); T.esc(); T.delta(revised, '不应出现的迟到文本'); T.done(revised); await T.wait(60);
+    T.delta(revised, '**简答**'); T.esc(); T.delta(revised, '不应出现的迟到文本'); T.done(revised);
+    await T.until(() => document.getElementById('answerBody').textContent.includes('已中断'), '取消状态显示');
     T.check('取消后迟到输出不会复活', !(await T.body()).includes('迟到文本') && (await T.body()).includes('已中断'), await T.body());
-    document.getElementById('btnPrev').click(); document.getElementById('btnEvidenceAnswer').click(); await T.wait(30);
+    document.getElementById('btnPrev').click(); document.getElementById('btnEvidenceAnswer').click();
+    await T.until(() => T.asks.length >= 3, '旧回答展开依据发起');
     T.check('旧回答可展开依据，原回答保留', T.lastAsk().action === 'evidence' && T.lastAsk().previousAnswer === '**原回答**' && T.lastAsk().extra === '这条旧问题', T.asks);
+  },
+  '回答终态在动画帧暂停时立即可操作': async () => {
+    T.type('动画帧暂停的问题'); await T.until(() => T.asks.length === 1, '原提问发起');
+    const requestFrame = window.requestAnimationFrame, frames = [];
+    window.requestAnimationFrame = cb => frames.push(cb);
+    try {
+      const original = T.lastAsk(); T.delta(original, '**原回答**'); T.done(original);
+      T.check('完成立即显示全文并启用改写，不等待动画帧', !document.getElementById('btnShortAnswer').disabled && document.getElementById('answerBody').textContent.includes('原回答'));
+      document.getElementById('btnShortAnswer').click(); document.getElementById('btnShortAnswer').click();
+      T.check('动画帧暂停时连续点击仍只创建一条改写', T.asks.length === 2 && T.lastAsk().action === 'shorter', T.asks);
+      const revised = T.lastAsk(); T.delta(revised, '**简答**'); T.esc(); T.delta(revised, '迟到文本'); T.done(revised);
+      frames.forEach(cb => cb(performance.now()));
+      T.check('迟到事件和旧动画帧不复活取消请求', document.getElementById('answerBody').textContent.includes('已中断') && !document.getElementById('answerBody').textContent.includes('迟到文本'));
+      document.getElementById('btnRetryAnswer').click();
+      T.sendAi({ id: T.lastAsk().id, type: 'error', message: '测试失败' });
+      T.check('错误终态立即显示并允许重答', document.getElementById('answerBody').textContent.includes('测试失败') && !document.getElementById('btnRetryAnswer').disabled);
+    } finally { window.requestAnimationFrame = requestFrame; }
   },
   '两步引导与本机试音释放': async () => {
     document.getElementById('btnReplayGuide').click(); await T.wait(30);

@@ -24,14 +24,50 @@ test('桥接健康仅证明桥接，独立 mock 后端，不把占用端口当�
 test('内嵌实例有界恢复、关闭与手动重启；不会关闭外部进程', async () => {
   let starts = 0, closed = 0, current;
   const opts = { key: 'same', url: 'ws://127.0.0.1:8041/x', port: 8041 };
-  const manager = createServiceManager({ options: () => opts, fetcher: async () => ({ ok: true, json: async () => ({ service: 'quietcue-asr-stream' }) }), start: async () => {
-    starts++; current = { wss: { _server: { listening: true }, on() {} }, close: async () => { closed++; } }; return current;
+  const manager = createServiceManager({ options: () => opts, fetcher: async () => ({ ok: Boolean(current?.wss._server.listening), status: 503, json: async () => ({ service: 'quietcue-asr-stream' }) }), start: async () => {
+    starts++; current = { wss: { _server: { listening: true }, on() {} }, close: async () => { closed++; current.wss._server.listening = false; } }; return current;
   }});
   await manager.ensure(); assert.equal(starts, 1);
   for (let i = 0; i < 3; i++) { current.wss._server.listening = false; await manager.ensure(); }
   assert.equal(starts, 3); assert.equal(closed, 3); assert.match(manager.snapshot().reason, /上限/);
   await manager.restart(); assert.equal(starts, 4); await manager.close(); assert.equal(closed, 4);
 
+});
+test('恢复启动失败也消耗两次预算，并发检查不继续启动；手动/配置改变可恢复', async t => {
+  let starts = 0, closed = 0, current, failStart = false;
+  let opts = { key: 'same', url: 'ws://127.0.0.1:8041/x', port: 8041 };
+  const manager = createServiceManager({ options: () => opts, fetcher: async () => ({ ok: Boolean(current?.wss._server.listening), status: 503, json: async () => ({ service: 'quietcue-asr-stream' }) }), start: async () => {
+    starts++;
+    if (failStart) throw new Error('启动失败');
+    current = { wss: { _server: { listening: true }, on() {} }, close: async () => { closed++; current.wss._server.listening = false; } };
+    return current;
+  } });
+  t.after(() => manager.close());
+  await manager.ensure();
+  current.wss._server.listening = false; failStart = true;
+  await Promise.all(Array.from({ length: 6 }, () => manager.ensure()));
+  assert.equal(starts, 3); assert.equal(closed, 1);
+  assert.equal(manager.snapshot().restarts, 2); assert.equal(manager.snapshot().running, false);
+  assert.match(manager.snapshot().reason, /上限.*修复.*重启/);
+  failStart = false;
+  assert.equal((await manager.restart()).restarts, 0); assert.equal(starts, 4);
+  current.wss._server.listening = false; failStart = true;
+  await Promise.all(Array.from({ length: 6 }, () => manager.ensure()));
+  assert.equal(starts, 6);
+  failStart = false; opts = { ...opts, key: 'changed', port: 8042, url: 'ws://127.0.0.1:8042/x' };
+  assert.equal((await manager.ensure()).restarts, 0); assert.equal(starts, 7);
+});
+test('首次启动失败同样有界，已健康的外部桥接不重复尝试占用端口', async t => {
+  let starts = 0, healthy = false;
+  const manager = createServiceManager({ options: () => ({ key: 'same', url: 'ws://127.0.0.1:8041/x', port: 8041 }), fetcher: async () => ({ ok: healthy, status: 503, json: async () => ({ service: 'quietcue-asr-stream' }) }), start: async () => { starts++; throw new Error('端口占用'); } });
+  t.after(() => manager.close());
+  await Promise.all(Array.from({ length: 6 }, () => manager.ensure()));
+  assert.equal(starts, 3); assert.equal(manager.snapshot().restarts, 2); assert.match(manager.snapshot().reason, /上限/);
+  healthy = true;
+  const external = await manager.restart();
+  assert.equal(starts, 4); assert.equal(external.healthy, true); assert.equal(external.source, '外部/端口占用');
+  await Promise.all(Array.from({ length: 6 }, () => manager.ensure()));
+  assert.equal(starts, 4); assert.equal(manager.snapshot().restarts, 0);
 });
 test('本机发现有限候选、自动填默认项、保留手工覆盖；认证错误可解释', async () => {
   const seen = [];

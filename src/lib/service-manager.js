@@ -25,7 +25,8 @@ async function bridgeHealth(fetcher, raw) {
 }
 function createServiceManager({ start, fetcher, options, intervalMs = 10000, onState = () => {} }) {
   let owned = null, config = null, pending = Promise.resolve(), stopped = false, timer = null;
-  let restarts = 0, restartWindow = 0;
+  const maxRestarts = 2;
+  let restarts = 0, startAttempted = false;
   let state = { source: '未配置', running: false, healthy: false, port: null, restarts: 0, reason: '' };
   const logs = [];
   function log(message) { logs.push(`${new Date().toISOString()} ${message}`); if (logs.length > 80) logs.shift(); onState(snapshot()); }
@@ -38,28 +39,34 @@ function createServiceManager({ start, fetcher, options, intervalMs = 10000, onS
     const next = options();
     if (stopped) return snapshot();
     if (!next) {
-      await closeOwned(); config = null;
+      await closeOwned(); config = null; restarts = 0; startAttempted = false;
       state = { source: '未配置', running: false, healthy: false, port: null, restarts, reason: '填写本地流式地址或使用云端转写' };
       onState(snapshot()); return snapshot();
     }
     if (!config || config.key !== next.key) {
-      await closeOwned(); config = next; restarts = 0; restartWindow = Date.now();
+      await closeOwned(); config = next; restarts = 0; startAttempted = false;
     }
     if (owned && !owned.wss._server.listening) {
       await closeOwned();
-      if (Date.now() - restartWindow > 60000) { restarts = 0; restartWindow = Date.now(); }
-      restarts++; log('内嵌实例停止，尝试恢复');
+      log('内嵌实例停止');
     }
-    if (!owned && restarts <= 2) {
+    // A failed start consumes the same budget as a stopped owned instance.
+    // Keep probing external bridges, but leave a healthy external process alone.
+    let health = !owned && startAttempted ? await bridgeHealth(fetcher, next.url) : null;
+    if (!owned && !health?.ok && (!startAttempted || restarts < maxRestarts)) {
+      if (startAttempted) { restarts++; log(`尝试恢复内嵌实例（${restarts}/${maxRestarts}）`); }
+      startAttempted = true;
       try {
         owned = await start({ ...next, log });
         // No unhandled EventEmitter error; heartbeat will observe a closed server.
         owned.wss.on('error', () => log('内嵌实例错误：检查端口和后端服务'));
         log('内嵌实例启动');
       } catch (_) { log('内嵌实例未启动：探测占用端口'); }
+      health = null;
     }
-    const health = await bridgeHealth(fetcher, next.url);
-    state = { source: owned ? '内嵌' : '外部/端口占用', running: Boolean(owned || health.ok), healthy: health.ok, port: next.port, restarts, reason: restarts > 2 ? '自动恢复达到上限：修复后点击重启内嵌服务' : health.reason || '桥接可用；后端需单独测试' };
+    health ||= await bridgeHealth(fetcher, next.url);
+    const exhausted = !owned && !health.ok && startAttempted && restarts >= maxRestarts;
+    state = { source: owned ? '内嵌' : '外部/端口占用', running: Boolean(owned || health.ok), healthy: health.ok, port: next.port, restarts, reason: exhausted ? '自动恢复达到上限：修复后点击重启内嵌服务' : health.reason || '桥接可用；后端需单独测试' };
     onState(snapshot()); return snapshot();
   }
   function ensure() {
@@ -69,7 +76,7 @@ function createServiceManager({ start, fetcher, options, intervalMs = 10000, onS
   }
   async function restart() {
     // Serializing protects live clients from concurrent close/start races.
-    pending = pending.catch(() => {}).then(async () => { await closeOwned(); restarts = 0; restartWindow = Date.now(); log('用户重启内嵌实例'); });
+    pending = pending.catch(() => {}).then(async () => { await closeOwned(); restarts = 0; startAttempted = false; log('用户重启内嵌实例'); });
     return ensure();
   }
   async function close() { stopped = true; clearInterval(timer); await pending.catch(() => {}); await closeOwned(); }
