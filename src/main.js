@@ -52,70 +52,9 @@ if (process.env.QC_USER_DATA) app.setPath('userData', process.env.QC_USER_DATA);
 // 设置
 // ---------------------------------------------------------------------------
 
-const DEFAULT_SHORTCUTS = {
-  toggleWindow: 'CommandOrControl+\\',
-  ask: 'CommandOrControl+Shift+Enter',
-  clickThrough: 'CommandOrControl+Shift+\\',
-  listen: 'CommandOrControl+Alt+L',
-  // Windows 上 Ctrl+Alt+方向键常被显卡驱动占用（旋转屏幕），改用 PageUp/PageDown
-  scrollUp: IS_WIN ? 'Control+Alt+PageUp' : 'CommandOrControl+Alt+Up',
-  scrollDown: IS_WIN ? 'Control+Alt+PageDown' : 'CommandOrControl+Alt+Down',
-  prompterPlay: 'CommandOrControl+Alt+P',
-  shot: 'CommandOrControl+Alt+S',
-};
-
-const SHORTCUT_NAMES = {
-  toggleWindow: '显示 / 隐藏窗口',
-  ask: '生成回答',
-  clickThrough: '鼠标穿透',
-  listen: '开始 / 停止监听',
-  scrollUp: '向上滚动',
-  scrollDown: '向下滚动',
-  prompterPlay: '提词滚动',
-  shot: '截图提问',
-};
-
-const DEFAULTS = {
-  deepseekKey: '',
-  deepseekBaseUrl: 'https://api.deepseek.com',
-  chatModel: 'deepseek-flash',
-  thinking: false,
-  asrProvider: 'deepseek', // deepseek | openai | realtime（阿里云百炼，边说边出字）
-  rtUrl: '',
-  rtKey: '',
-  rtModel: 'paraformer-realtime-v2',
-  asrBaseUrl: 'https://api.siliconflow.cn/v1',
-  asrKey: '',
-  asrModel: 'FunAudioLLM/SenseVoiceSmall',
-  asrLanguage: '',
-  asrMode: 'balanced', // low | balanced | accurate
-  asrStreamUrl: '', // 本地流式 WebSocket 地址（可选）
-  asrFallback: '', // '' | deepseek | openai
-  captureSystem: true,
-  captureMic: true,
-  micDeviceId: 'default',
-  vadSensitivity: 0.5,
-  pauseMs: 700, // 对方停顿多久算说完一句（400~1500）
-  autoAnswer: true,
-  profiles: null, // 多套背景资料，见 lib/profiles.js
-  activeProfile: '',
-  saveSessions: true, // 对话记录存在本机
-  checkUpdates: true,
-  opacity: 0.94,
-  fontSize: 15,
-  theme: 'dark', // dark | light | auto（跟随屏幕）
-  contentProtection: true,
-  hideDockIcon: true,
-  macAudioBackend: 'sck', // sck | catap（改了要重启）
-  prompterText: '',
-  prompterSpeed: 30,
-  prompterFontSize: 28,
-  prompterFollow: false, // 跟着说话滚动
-  bounds: null,
-  onboarded: false, // 是否走完新手引导
-  shortcuts: { ...DEFAULT_SHORTCUTS },
-};
-
+const { DEFAULTS, DEFAULT_SHORTCUTS, SHORTCUT_NAMES } = require('./lib/default-settings').createDefaults();
+const windowState = require('./lib/window-state');
+const services = require('./lib/service-manager');
 const SECRET_KEYS = ['deepseekKey', 'asrKey', 'rtKey'];
 const asrMetrics = createAsrMetrics();
 const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
@@ -192,6 +131,8 @@ function publicSettings() {
   const out = { ...settings, shortcuts: { ...settings.shortcuts } };
   for (const k of SECRET_KEYS) out[k] = getSecret(k);
   delete out.bounds;
+  delete out.displayBounds;
+  delete out.serviceManualFields;
   const active = profiles.activeOf(settings);
   out.context = active.context;
   out.customPrompt = active.customPrompt;
@@ -265,21 +206,6 @@ let tray = null;
 let clickThrough = false;
 let quitting = false;
 const shortcutErrors = {};
-
-function defaultBounds() {
-  const area = screen.getPrimaryDisplay().workArea;
-  const width = 440;
-  const height = 640;
-  return { width, height, x: area.x + area.width - width - 24, y: area.y + 48 };
-}
-
-function boundsVisible(b) {
-  if (!b || typeof b !== 'object') return false;
-  return screen.getAllDisplays().some((d) => {
-    const a = d.workArea;
-    return b.x < a.x + a.width - 40 && b.x + b.width > a.x + 40 && b.y >= a.y - 10 && b.y < a.y + a.height - 40;
-  });
-}
 
 function applyProtection() {
   if (!win) return;
@@ -405,7 +331,7 @@ function applyDock() {
 }
 
 function createWindow() {
-  let bounds = boundsVisible(settings.bounds) ? settings.bounds : defaultBounds();
+  let bounds = windowState.restoreBounds(settings, screen.getAllDisplays(), screen.getDisplayNearestPoint(screen.getCursorScreenPoint()));
   if (devEnv('QC_POS')) {
     const [x, y] = devEnv('QC_POS').split(',').map(Number);
     bounds = { ...bounds, x, y };
@@ -454,15 +380,12 @@ function createWindow() {
   });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
-  const query = {};
+  const query = { theme: normalizeTheme(settings.theme) };
   if (devEnv('QC_TAB')) query.tab = devEnv('QC_TAB');
   if (devEnv('QC_DEMO')) query.demo = devEnv('QC_DEMO');
   win.loadFile(path.join(RENDERER_DIR, 'index.html'), { query });
 
-  win.once('ready-to-show', () => {
-    if (devEnv('QC_SNAPSHOT')) win.showInactive();
-    else win.show();
-  });
+  win.once('ready-to-show', () => win.showInactive());
   win.on('show', () => {
     updateTrayMenu();
     syncThemeSampler(true);
@@ -479,9 +402,22 @@ function createWindow() {
     saveTimer = setTimeout(() => {
       if (!win || win.isDestroyed()) return;
       settings.bounds = win.getBounds();
+      const display = screen.getDisplayMatching(settings.bounds);
+      settings.displayBounds = { ...settings.displayBounds, [display.id]: settings.bounds };
       saveSettings();
     }, 500);
   };
+  const fitDisplay = () => {
+    if (!win || win.isDestroyed()) return;
+    win.setBounds(windowState.restoreBounds({ bounds: win.getBounds() }, screen.getAllDisplays(), screen.getDisplayMatching(win.getBounds())));
+  };
+  screen.on('display-removed', fitDisplay);
+  screen.on('display-metrics-changed', fitDisplay);
+  win.once('closed', () => {
+    clearTimeout(saveTimer);
+    screen.removeListener('display-removed', fitDisplay);
+    screen.removeListener('display-metrics-changed', fitDisplay);
+  });
   win.on('moved', rememberBounds);
   win.on('resized', rememberBounds);
   win.on('close', (e) => {
@@ -752,14 +688,14 @@ function multipart(fields, file) {
   return { body: Buffer.concat(parts), contentType: `multipart/form-data; boundary=${boundary}` };
 }
 
-async function transcribe(wav, provider = settings.asrProvider) {
+async function transcribe(wav, provider = settings.asrProvider, opts = {}) {
   const startedAt = Date.now();
   const buf = toBuffer(wav);
   if (!buf || buf.length < 100) throw new Error('音频为空');
   if (buf.length > 8 * 1024 * 1024) throw new Error('音频太大');
   const useDeepseek = provider !== 'openai';
   const key = useDeepseek ? getSecret('deepseekKey') : getSecret('asrKey');
-  if (!key) throw new Error(useDeepseek ? '还没填 DeepSeek API Key（设置页）' : '还没填转写服务的 API Key（设置页）');
+  if (!key && !services.isLoopback(useDeepseek ? deepseekBase() : settings.asrBaseUrl)) throw new Error(useDeepseek ? '还没填 DeepSeek API Key（设置页）' : '还没填转写服务的 API Key（设置页）');
 
   const url = useDeepseek ? `${deepseekRoot()}/v1/tools/asr` : `${trimSlash(settings.asrBaseUrl)}/audio/transcriptions`;
   const fields = {};
@@ -780,8 +716,9 @@ async function transcribe(wav, provider = settings.asrProvider) {
       });
       if (!res.ok) throw new HttpError(res.status, await readError(res));
       const json = await res.json();
-      return typeof json.text === 'string' ? json.text : '';
-    });
+      if (typeof json.text !== 'string') throw new Error('转写接口响应缺少 text');
+      return json.text;
+    }, opts);
     asrMetrics.record('batch', true, Date.now() - startedAt);
     return text;
   } catch (err) {
@@ -814,7 +751,7 @@ async function transcribeStream(wav, provider = settings.asrProvider, onDelta = 
   if (buf.length > 8 * 1024 * 1024) throw new Error('音频太大');
   if (provider !== 'openai') return transcribe(wav, provider);
   const key = getSecret('asrKey');
-  if (!key) throw new Error('还没填转写服务的 API Key（设置页）');
+  if (!key && !services.isLoopback(settings.asrBaseUrl)) throw new Error('还没填转写服务的 API Key（设置页）');
 
   const url = `${trimSlash(settings.asrBaseUrl)}/audio/transcriptions`;
   const fields = {
@@ -929,8 +866,8 @@ async function transcribeStream(wav, provider = settings.asrProvider, onDelta = 
 function fallbackProvider(primary) {
   const fb = settings.asrFallback;
   if (!fb || fb === primary || fb === 'realtime') return '';
-  if (fb === 'deepseek' && !getSecret('deepseekKey')) return '';
-  if (fb === 'openai' && !getSecret('asrKey')) return '';
+  if (fb === 'deepseek' && !getSecret('deepseekKey') && !services.isLoopback(deepseekBase())) return '';
+  if (fb === 'openai' && !getSecret('asrKey') && !services.isLoopback(settings.asrBaseUrl)) return '';
   return fb;
 }
 
@@ -996,7 +933,7 @@ function sanitizeAsk(payload) {
         .filter((l) => l && typeof l.text === 'string')
         .map((l) => ({ who: l.who === 'me' ? 'me' : 'them', text: l.text.slice(0, 2000), ts: Number(l.ts) || Date.now() }))
     : [];
-  return { transcript, extra: typeof p.extra === 'string' ? p.extra.slice(0, 4000) : '', shot: p.shot === true };
+  return { transcript, extra: typeof p.extra === 'string' ? p.extra.slice(0, 4000) : '', shot: p.shot === true, action: ['retry', 'shorter', 'evidence'].includes(p.action) ? p.action : '', previousAnswer: typeof p.previousAnswer === 'string' ? p.previousAnswer.slice(0, 4000) : '' };
 }
 
 const CONNECT_TIMEOUT_MS = 25000;
@@ -1005,7 +942,7 @@ const IDLE_TIMEOUT_MS = 20000;
 async function askStream(id, payload) {
   const send = (ev) => sendToRenderer('ai:event', { id, ...ev });
   const key = getSecret('deepseekKey');
-  if (!key) return send({ type: 'error', message: '还没填 DeepSeek API Key（设置页）' });
+  if (!key && !services.isLoopback(deepseekBase())) return send({ type: 'error', message: '还没填 DeepSeek API Key（设置页）' });
 
   const ctrl = new AbortController();
   inflight.set(id, ctrl);
@@ -1020,11 +957,11 @@ async function askStream(id, payload) {
   };
 
   try {
-    const { transcript, extra, shot } = sanitizeAsk(payload);
+    const { transcript, extra, shot, action, previousAnswer } = sanitizeAsk(payload);
     const { context, customPrompt } = profiles.activeOf(settings);
     const image = shot ? await captureScreen() : '';
     if (ctrl.signal.aborted) return send({ type: 'cancelled' });
-    const messages = buildMessages({ transcript, context, customPrompt, extra, image });
+    const messages = buildMessages({ transcript, context, customPrompt, extra, image, action, previousAnswer });
     arm(CONNECT_TIMEOUT_MS, `连接超时（${CONNECT_TIMEOUT_MS / 1000} 秒没有响应）`);
     const res = await net.fetch(`${deepseekBase()}/chat/completions`, {
       method: 'POST',
@@ -1134,7 +1071,7 @@ async function summarize(id) {
   if (!session) throw new Error('这条记录不在了');
   if (!session.lines.length) throw new Error('这条记录里没有对话，没法总结');
   const key = getSecret('deepseekKey');
-  if (!key) throw new Error('还没填 DeepSeek API Key（设置页）');
+  if (!key && !services.isLoopback(deepseekBase())) throw new Error('还没填 DeepSeek API Key（设置页）');
   const res = await net.fetch(`${deepseekBase()}/chat/completions`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
@@ -1207,65 +1144,18 @@ function testRealtime() {
 }
 
 // 本地流式 WebSocket：持续送 PCM，服务端用本地 Qwen3-ASR 做滑动窗口断句。
-let embeddedLocalServer = null;
-let embeddedLocalServerStarting = null;
-
 function localStreamTarget() {
   const raw = String(settings.asrStreamUrl || '').trim();
-  if (!raw) return null;
-  let u;
-  try {
-    u = new URL(raw);
-  } catch (_) {
-    return null;
-  }
+  if (!services.isLoopback(raw)) return null;
+  const u = new URL(raw);
   if (u.protocol !== 'ws:') return null;
-  if (!['localhost', '127.0.0.1', '::1', '[::1]'].includes(u.hostname)) return null;
-  const host = u.hostname === '::1' || u.hostname === '[::1]' ? '::1' : u.hostname === 'localhost' ? '127.0.0.1' : u.hostname;
+  const host = u.hostname === '[::1]' ? '::1' : u.hostname === 'localhost' ? '127.0.0.1' : u.hostname;
   const port = Number(u.port) || 80;
-  const key = `${host}:${port}|${trimSlash(settings.asrBaseUrl)}|${settings.asrModel}|${getSecret('asrKey')}`;
-  return { host, port, key };
+  return { host, port, url: raw, qwenUrl: `${trimSlash(settings.asrBaseUrl)}/audio/transcriptions`, apiKey: getSecret('asrKey'), model: settings.asrModel,
+    key: `${raw}|${settings.asrBaseUrl}|${settings.asrModel}|${getSecret('asrKey')}` };
 }
-
-async function ensureEmbeddedLocalServer() {
-  const target = localStreamTarget();
-  if (!target) return null;
-  if (embeddedLocalServer && embeddedLocalServer.key === target.key) return embeddedLocalServer;
-  if (embeddedLocalServerStarting) {
-    await embeddedLocalServerStarting.catch(() => {});
-    if (embeddedLocalServer && embeddedLocalServer.key === target.key) return embeddedLocalServer;
-  }
-  if (embeddedLocalServer) {
-    try {
-      await embeddedLocalServer.close();
-    } catch (_) {
-      /* ignore */
-    }
-    embeddedLocalServer = null;
-  }
-  embeddedLocalServerStarting = (async () => {
-    try {
-      const srv = await startLocalStreamServer({
-        host: target.host,
-        port: target.port,
-        qwenUrl: `${trimSlash(settings.asrBaseUrl)}/audio/transcriptions`,
-        apiKey: getSecret('asrKey'),
-        token: '',
-        model: settings.asrModel || 'qwen3-asr',
-        log: () => {},
-      });
-      embeddedLocalServer = { ...srv, key: target.key };
-      return embeddedLocalServer;
-    } catch (err) {
-      // 端口已被外部服务占用等情况：仍然尝试连接已有服务
-      console.warn('[asr] 内嵌本地流式服务未启动：' + errMsg(err));
-      return null;
-    } finally {
-      embeddedLocalServerStarting = null;
-    }
-  })();
-  return embeddedLocalServerStarting;
-}
+const localService = services.createServiceManager({ start: startLocalStreamServer, fetcher: (...args) => net.fetch(...args), options: localStreamTarget, onState: s => sendToRenderer('services:state', s) });
+const ensureEmbeddedLocalServer = () => localService.ensure();
 
 function localStreamOptions(opts = {}) {
   const url = String(settings.asrStreamUrl || '').trim();
@@ -1329,7 +1219,7 @@ async function testLocalStream() {
       },
       onText: () => {},
       onError: (message) => (error = message),
-      onClose: () => (started ? resolve('本地流式接口正常') : reject(new Error(error || '连接被关闭'))),
+      onClose: () => (started ? resolve('桥接连接正常（Qwen 后端请用一键诊断验证）') : reject(new Error(error || '连接被关闭'))),
     });
   });
 }
@@ -1397,18 +1287,19 @@ async function applyUpdate() {
   }
 }
 
-async function testDeepseek() {
+async function testDeepseek(timeoutMs = 30000) {
   const key = getSecret('deepseekKey');
-  if (!key) throw new Error('先填 API Key');
+  if (!key && !services.isLoopback(deepseekBase())) throw new Error('先填 API Key');
   const res = await net.fetch(`${deepseekBase()}/chat/completions`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ...chatBody([{ role: 'user', content: '只回复两个字：正常' }], false), max_tokens: 20 }),
-    signal: AbortSignal.timeout(30000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!res.ok) throw new Error(await readError(res));
   const json = await res.json();
   const text = json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content;
+  if (!String(text || '').trim()) throw new Error('模型没有返回内容');
   return `连接正常（${json.model || settings.chatModel}）：${String(text || '').trim().slice(0, 30)}`;
 }
 
@@ -1524,13 +1415,7 @@ function applySettingSideEffects(changed) {
     setTimeout(() => win && win.setAlwaysOnTop(true, 'screen-saver'), 200);
   }
   if ('shortcuts' in changed) registerShortcuts();
-  if ('asrStreamUrl' in changed) {
-    if (localStreamTarget()) ensureEmbeddedLocalServer();
-    else if (embeddedLocalServer) {
-      embeddedLocalServer.close().catch(() => {});
-      embeddedLocalServer = null;
-    }
-  }
+  if (['asrStreamUrl', 'asrBaseUrl', 'asrModel', 'asrKey'].some(k => k in changed)) localService.ensure().catch(() => {});
 }
 
 function applySettingsPatch(patch) {
@@ -1541,7 +1426,7 @@ function applySettingsPatch(patch) {
   for (const k of ['context', 'customPrompt']) if (typeof patch[k] === 'string') text[k] = patch[k].slice(0, 200000);
   if (Object.keys(text).length) Object.assign(settings, profiles.patchProfile(settings, settings.activeProfile, text));
   for (const [k, v] of Object.entries(patch)) {
-    if (!(k in DEFAULTS) || ['bounds', 'profiles', 'activeProfile'].includes(k)) continue;
+    if (!(k in DEFAULTS) || ['bounds', 'displayBounds', 'serviceManualFields', 'profiles', 'activeProfile'].includes(k)) continue;
     if (SECRET_KEYS.includes(k)) {
       const val = String(v || '').trim();
       if (val !== getSecret(k) || secretErrors.has(k)) {
@@ -1586,11 +1471,19 @@ function applySettingsPatch(patch) {
   return changed;
 }
 
+function rememberManualFields(patch) {
+  const fields = ['asrBaseUrl', 'asrStreamUrl', 'asrModel', 'asrProvider', 'deepseekBaseUrl', 'chatModel'];
+  const all = new Set(String(settings.serviceManualFields || '').split(',').filter(Boolean));
+  for (const key of fields) if (Object.hasOwn(patch, key)) all.add(key);
+  settings.serviceManualFields = [...all].join(',');
+}
+
 function setupIpc() {
   handle('settings:get', () => publicSettings());
 
   handle('settings:set', (_e, patch) => {
     if (!patch || typeof patch !== 'object') return publicSettings();
+    rememberManualFields(patch);
     const changed = applySettingsPatch(patch);
     saveSettings();
     applySettingSideEffects(changed);
@@ -1636,6 +1529,7 @@ function setupIpc() {
     const nextProfiles = Array.isArray(raw.profiles)
       ? profiles.normalizeProfiles({ profiles: raw.profiles, activeProfile: raw.activeProfile })
       : null;
+    rememberManualFields(raw);
     const changed = applySettingsPatch(raw);
     if (nextProfiles) {
       settings.profiles = nextProfiles.profiles;
@@ -1828,6 +1722,32 @@ function setupIpc() {
     }
   });
 
+  handle('services:cloud', () => {
+    const patch = services.cloudModePatch(settings, DEFAULTS);
+    settings.serviceManualFields = String(settings.serviceManualFields || '').split(',').filter(k => !(k in patch)).join(',');
+    const changed = applySettingsPatch(patch); saveSettings(); applySettingSideEffects(changed);
+    return publicSettings();
+  });
+  handle('services:status', () => localService.ensure());
+  handle('services:restart', () => localService.restart());
+  handle('services:discover', async () => {
+    const before = { ...settings };
+    const found = await services.discoverServices((...args) => net.fetch(...args));
+    const patch = services.discoveryPatch(found, settings, DEFAULTS);
+    for (const k of Object.keys(patch)) if (settings[k] !== before[k]) delete patch[k];
+    const changed = applySettingsPatch(patch);
+    saveSettings(); applySettingSideEffects(changed);
+    return { settings: publicSettings(), found: { asr: Boolean(found.asr), llm: Boolean(found.llm), bridge: found.bridge }, applied: Object.keys(patch) };
+  });
+  handle('diagnostics:run', async () => {
+    const localState = await localService.ensure();
+    const keyPresent = Object.fromEntries(SECRET_KEYS.map(k => [k, Boolean(getSecret(k))]));
+    keyPresent.asrToken = getSecret(settings.asrProvider === 'deepseek' ? 'deepseekKey' : 'asrKey');
+    return require('./lib/diagnostics').diagnose({ settings, permissions: permissionStatus(), secretErrors: [...secretErrors], keyPresent,
+      fetcher: (...args) => net.fetch(...args), localState, testLlm: () => testDeepseek(8000),
+      testAsr: () => settings.asrProvider === 'realtime' ? testRealtime() : transcribe(silentWav(0.2), settings.asrProvider, { timeoutMs: 8000, totalMs: 8000, attempts: 1 }) });
+  });
+
   handle('perm:status', () => permissionStatus());
   handle('perm:askMic', async () => {
     if (!IS_MAC) return true;
@@ -1886,6 +1806,7 @@ app.whenReady().then(() => {
 
 app.on('before-quit', () => {
   quitting = true;
+  localService.close().catch(() => {});
 });
 
 app.on('will-quit', () => {

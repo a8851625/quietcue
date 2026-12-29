@@ -1,0 +1,57 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const http = require('node:http');
+const { startServer } = require('../scripts/asr-stream-server');
+const { bridgeHealth, createServiceManager, discoverServices, discoveryPatch, cloudModePatch, probeJson } = require('../src/lib/service-manager');
+const { diagnose } = require('../src/lib/diagnostics');
+const { createDefaults } = require('../src/lib/default-settings');
+
+test('桥接健康仅证明桥接，独立 mock 后端，不把占用端口当健康', async t => {
+  const srv = await startServer({ port: 0 }); t.after(() => srv.close());
+  const url = `ws://127.0.0.1:${srv.port}/v1/asr/stream`;
+  assert.deepEqual(await bridgeHealth(fetch, url), { ok: true });
+  const health = await (await fetch(`http://127.0.0.1:${srv.port}/health`)).json();
+  assert.equal(health.backend, 'not-tested');
+  const other = http.createServer((req, res) => res.end('{}'));
+  await new Promise(r => other.listen(0, '127.0.0.1', r)); t.after(() => new Promise(r => other.close(r)));
+  const occupied = `ws://127.0.0.1:${other.address().port}/x`;
+  assert.equal((await bridgeHealth(fetch, occupied)).ok, false);
+  const manager = createServiceManager({ start: startServer, fetcher: fetch, options: () => ({ key: occupied, url: occupied, host: '127.0.0.1', port: other.address().port }) });
+  assert.equal((await manager.ensure()).healthy, false); await manager.restart(); await manager.close();
+  assert.equal((await fetch(`http://127.0.0.1:${other.address().port}/health`)).status, 200);
+});
+test('内嵌实例有界恢复、关闭与手动重启；不会关闭外部进程', async () => {
+  let starts = 0, closed = 0, current;
+  const opts = { key: 'same', url: 'ws://127.0.0.1:8041/x', port: 8041 };
+  const manager = createServiceManager({ options: () => opts, fetcher: async () => ({ ok: true, json: async () => ({ service: 'quietcue-asr-stream' }) }), start: async () => {
+    starts++; current = { wss: { _server: { listening: true }, on() {} }, close: async () => { closed++; } }; return current;
+  }});
+  await manager.ensure(); assert.equal(starts, 1);
+  for (let i = 0; i < 3; i++) { current.wss._server.listening = false; await manager.ensure(); }
+  assert.equal(starts, 3); assert.equal(closed, 3); assert.match(manager.snapshot().reason, /上限/);
+  await manager.restart(); assert.equal(starts, 4); await manager.close(); assert.equal(closed, 4);
+
+});
+test('本机发现有限候选、自动填默认项、保留手工覆盖；认证错误可解释', async () => {
+  const seen = [];
+  const found = await discoverServices(async url => {
+    seen.push(url); return { ok: true, json: async () => url.endsWith('/health') ? { service: 'quietcue-asr-stream' } : { data: [{ id: url.includes(':8000/') ? 'qwen3-asr' : 'local-chat' }] } };
+  });
+  assert.equal(seen.length, 4); assert.ok(seen.every(u => u.startsWith('http://127.0.0.1:')));
+  const { DEFAULTS } = createDefaults();
+  assert.equal(discoveryPatch(found, DEFAULTS, DEFAULTS).chatModel, 'local-chat');
+  assert.deepEqual(discoveryPatch(found, { ...DEFAULTS, serviceManualFields: 'asrBaseUrl,asrStreamUrl,deepseekBaseUrl' }, DEFAULTS), {});
+  assert.deepEqual(discoveryPatch(found, { ...DEFAULTS, asrBaseUrl: 'http://localhost:9999/v1', asrStreamUrl: 'ws://localhost:9998/x', deepseekBaseUrl: 'https://example.org', chatModel: 'custom' }, DEFAULTS), {});
+  const cloud = cloudModePatch({ ...DEFAULTS, deepseekBaseUrl: 'http://localhost:1234/v1', asrBaseUrl: 'http://localhost:8000/v1', asrProvider: 'openai' }, DEFAULTS);
+  assert.equal(cloud.deepseekBaseUrl, DEFAULTS.deepseekBaseUrl); assert.equal(cloud.asrProvider, 'deepseek');
+  assert.deepEqual(cloudModePatch({ ...DEFAULTS, deepseekBaseUrl: 'https://example.org' }, DEFAULTS), {});
+  assert.match((await probeJson(async () => ({ ok: false, status: 401 }), 'http://localhost/x')).reason, /认证/);
+});
+test('诊断标明权限/解密/后端未验证，不包含密钥', async () => {
+  const settings = createDefaults().DEFAULTS;
+  const rows = await diagnose({ settings: { ...settings, asrProvider: 'openai', asrStreamUrl: 'ws://127.0.0.1:8041/x' }, permissions: { mic: 'denied', screen: 'unknown' }, secretErrors: ['deepseekKey'], keyPresent: { deepseekKey: false, asrKey: false, asrToken: 'test-secret' }, fetcher: async () => { throw new Error('test-secret'); }, localState: { source: '内嵌', port: 8041, healthy: true, reason: '桥接可用；后端需单独测试' }, testLlm: async () => { throw new Error('test-secret'); } });
+  assert.equal(rows.find(r => r.name === 'ASR 后端').status, 'unknown'); assert.equal(rows.find(r => r.name === 'LLM 服务').status, 'error');
+  assert.match(rows.find(r => r.name.includes('deepseek')).detail, /无法解密/);
+  assert.ok(!JSON.stringify(rows).includes('test-secret'));
+});

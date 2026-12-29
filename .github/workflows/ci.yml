@@ -52,6 +52,9 @@ jobs:
       - name: E2E Mock ASR
         run: xvfb-run -a --server-args="-screen 0 1280x1024x24" node test/e2e-mock.js
 
+      - name: E2E Features (deterministic audio and screen fixtures)
+        run: xvfb-run -a --server-args="-screen 0 1280x1024x24" node test/e2e-features.js
+
   gate-passed:
     name: Gate / Gate Passed (aggregated)
     needs: [unit, e2e]
