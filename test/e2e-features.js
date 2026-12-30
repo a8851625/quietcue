@@ -282,19 +282,37 @@ async function partFollow({ page }) {
   await page.run(click('#prompterFollow'));
   check('打开跟随后隐藏速度条', await page.run(`document.getElementById('prompterFollow').checked && document.getElementById('prompterSpeedBox').hidden`));
   await page.run(click('#btnPrompterPlay'));
-  try { await page.until(`document.getElementById('prompterView').scrollTop > 60`, 15000); }
-  catch (err) {
-    console.log('Follow diagnostic:', JSON.stringify({ asrRequests: log.asr.length, ui: await page.run(`({ status: document.getElementById('statusbar').textContent, button: document.getElementById('btnPrompterPlay').textContent, scroll: document.getElementById('prompterView').scrollTop })`) }));
+  // 固定横坐标的 caret 可能落在同一行的开头，字体/换行不同就读不到句末。
+  // 用实际已读范围确认 ASR 定位，并比较目标字与可见引导带的中心。
+  const at = SCRIPT.indexOf(asrText) + asrText.length;
+  const measure = `(() => {
+    const view = document.getElementById('prompterView'), node = view.firstChild;
+    const read = [...(CSS.highlights.get('qc-read') || [])][0];
+    const range = document.createRange();
+    range.setStart(node, ${at - 1}); range.setEnd(node, ${at});
+    const target = range.getBoundingClientRect(), guide = document.querySelector('.guide').getBoundingClientRect();
+    const targetY = target.top + target.height / 2, guideY = guide.top + guide.height / 2;
+    return { readAt: read?.endContainer === node ? read.endOffset : null,
+      targetY, guideY, delta: targetY - guideY, scroll: view.scrollTop,
+      targetHeight: target.height, guideHeight: guide.height, guideVisible: !document.querySelector('.guide').hidden };
+  })()`;
+  try {
+    await page.until(`(${measure}).readAt === ${at}`, 15000);
+    check('转写定位到目标字并标记已读', log.asr.length > 0);
+    // 通过真实字号控件改变换行，覆盖同一句末在不同视觉行上的情况。
+    for (const fontSize of [28, 40]) {
+      await page.run(setValue('#prompterFont', fontSize));
+      const position = await page.until(`(() => {
+        const m = ${measure};
+        return m.readAt === ${at} && m.guideVisible && m.targetHeight > 0 && m.guideHeight > 0 && m.scroll > 60 && Math.abs(m.delta) <= 2 ? m : false;
+      })()`, 15000);
+      console.log('Follow geometry:', JSON.stringify({ fontSize, expectedAt: at, ...position }));
+      check(`念到的目标字落在引导带中心（字号 ${fontSize}）`, Math.abs(position.delta) <= 2);
+    }
+  } catch (err) {
+    console.log('Follow diagnostic:', JSON.stringify({ asrRequests: log.asr.length, position: await page.run(measure), ui: await page.run(`({ status: document.getElementById('statusbar').textContent, button: document.getElementById('btnPrompterPlay').textContent })`) }));
     throw err;
   }
-  await sleep(1500);
-  const line = await page.run(`(() => {
-    const view = document.getElementById('prompterView'), box = view.getBoundingClientRect();
-    const y = box.top + parseFloat(document.getElementById('prompterStage').style.getPropertyValue('--guide-top'));
-    const pos = document.caretPositionFromPoint(box.left + 60, y);
-    return pos ? view.textContent.slice(Math.max(0, pos.offset - 6), pos.offset + 6) : '未找到定位';
-  })()`);
-  check('念到的那句落在引导带上', /标签/.test(line), line);
   await page.shot('follow');
   await page.run(click('#btnPrompterPlay'));
   const n = log.asr.length;

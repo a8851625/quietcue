@@ -1609,6 +1609,8 @@
     stage.style.setProperty('--guide-top', `${guide}px`);
     view.style.paddingTop = `${Math.max(0, Math.round(guide - fs * 0.75))}px`;
     view.style.paddingBottom = `${h - guide}px`;
+    // 字号/窗口改变会重新换行；沿用已识别的位置，不能等下一次转写才重定位。
+    if (follow.target !== null && follow.follower) follow.target = scrollTopOf(follow.follower.charIndex());
   }
 
   function renderPrompter() {

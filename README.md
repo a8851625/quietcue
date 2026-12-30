@@ -250,6 +250,8 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ ELECTRON_BUILDER_
 
 Features E2E 默认明确跳过真实录屏，只在测试宿主模拟截图；运行错误/断言失败会失败，不会转成环境跳过。真实录屏需在已授权 macOS 手工执行 `QC_E2E_REAL_SCREEN=1 node test/e2e-features.js`，未授权会仅对真实录屏用例说明 SKIP；mock 结果不能代表真实验证。CI 在现有 E2E job 内实际执行 Features，聚合依赖与权限保持原样。
 
+跟随用例在真实采集/模拟 ASR 链路中检查已读范围与目标字相对引导带的几何位置，等待误差收敛到 2 像素以内，并通过字号控件验证重新换行后仍能对齐；超时会输出定位/滚动诊断并失败。跟随中修改字号或窗口大小时会重新定位当前已识别的字，无需等下一次转写。
+
 默认皮肤的文字/按钮对比度在 `test/experience.test.js` 对三种背景和悬停状态计算 AA；启动主题在阻塞脚本中先同步，再异步读设置，主窗口 backgroundColor 使用同一主题。主进程的默认设置、窗口位置、服务生命周期/诊断与渲染文本/回答改写已拆为独立可测试模块。
 
 ### 签名和发布
