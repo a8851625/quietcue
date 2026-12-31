@@ -43,13 +43,21 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 ## 第一次使用
 
-1. 打开后窗口在屏幕右上角，会显示四步引导：填 DeepSeek API Key（[platform.deepseek.com](https://platform.deepseek.com) 获取）→ 打开权限 → 试音 → 使用须知。前三步可以跳过，使用须知要勾选确认后才能开始。以后想再看，点 设置 → 最下面的"重新查看引导"。
+1. 打开后窗口在屏幕右上角，会显示两步引导：选择云端/本地模式（云端 Key 在 [platform.deepseek.com](https://platform.deepseek.com) 获取；本地模式探测服务）→ 测试麦克风/系统声音并确认使用须知。权限说明与重启恢复保留；试音可跳过，须知必须勾选。以后想再看，点 设置 → 最下面的"重新查看引导"。
 2. 可选：准备"背景资料"，AI 回答会优先参考。可以直接粘贴，也可以点 **导入文件** 选择简历、项目文档（txt / md / docx / pdf，可多选），或者把文件拖到设置页。导入的内容带着文件名接在已有资料后面，可以随时删改。只有前 3 万字会发给 AI，超出时字数会变色提醒。不同公司、不同会议可以各建一套"背景资料方案"，在设置页或助手页切换。
-3. 回到 **助手** 页，点 **开始监听**。没填 Key 时不会开始，会直接带你去填。
+3. 回到 **助手** 页，点 **开始监听**。云端服务没填 Key 时会带你去填写；本机无认证服务可不填 Key。
 
 试音只在本机看音量，不上传声音，离开那一步就停止采集。
 
+设置中的 Base URL、流式地址、转写模式等放在“高级设置”，原有能力和配置导入/导出保持兼容。本机探测只访问有限候选（ASR 8000、LLM 11434/1234、桥接 8041），根据模型接口填入默认项；手工编辑的地址、模型、服务选择不被覆盖，探测失败可手填。
+
+“服务与诊断”显示内嵌/外部来源、实际端口、运行状态、桥接健康与本次运行日志。一键诊断查询权限、密钥读取/解密状态，测试 ASR 静音接口和 LLM 连接/认证；实时转写检查握手/认证，保留原测试按钮。桥接健康不代表 Qwen 后端或真实音频已验证。首次启动失败或内嵌实例停止后最多自动恢复两次，失败尝试也计入预算；达到上限后继续检查健康，修复后点击重启或修改服务配置可重置预算。不会结束占用端口的外部服务，原转写降级规则保留。
+
+端口返回 HTTP 200 仍需符合桥接协议；空值、数组或其他服务响应会显示检查端口/地址的建议。探测模型时忽略无效响应与空模型名，继续检查其余候选，未找到时保留设置供手工填写。
+
 使用中：
+- 回答区可“重答 / 更短 / 展开依据”。操作针对当前条的问题和当时上下文，保留旧回答；生成中禁用，Esc 取消立即生效。依据只来自现有资料/转写，仍需核对。
+- 标题栏“极简”切换 HUD，只保留当前问题与最多三行回答；“完整”恢复。“静默”停止自动回答并保留采集，“暂停”释放采集，“继续”恢复原监听；隐藏遵循原快捷键与显示不抢焦点行为。行距/最大宽度在窗口设置，多屏位置按显示器记忆，拔屏后回到可见工作区。
 - 你正在说话（或刚停下不到 4 秒），或者翻看旧回答时，新的自动回答不会顶掉眼前这条，只在下方提示"有新回答"，点一下就切过去。新回答写出内容、并且你停下 4 秒后会自动切过去；翻看旧回答时不会自动切。
 - 手动生成或打字提问的回答还没写完时，对方又提问也不会打断它：新回答先在后台生成，等这条写完 4 秒后再切过去。
 - 回答从第一句开始显示，生成过程中不自动滚动；下面还有内容时会出现"下面还有"，点它往下翻。
@@ -58,7 +66,7 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 ### 会话记录
 
 - 监听或提问后，对话和 AI 回答自动存到本机，在 **记录** 页查看。录音不保存。
-- 点"生成总结"会把这场对话的文字发给 DeepSeek，整理出概要、结论和待办。总结可能有错，重要内容请核对。
+- 点"生成总结"会把这场对话的文字发给 DeepSeek，整理出概要、结论、待办和基于转写的风险。已有总结可一键复制 Markdown，完整会话导出保持可用。总结可能有错，重要内容请核对。
 - "清空"、重新打开应用，或停了 30 分钟以上再开始监听，都会另开一场。
 - 文件没有加密，存在 macOS 的 `~/Library/Application Support/QuietCue/sessions`、Windows 的 `%APPDATA%\QuietCue\sessions`。从 1.1 升级上来的默认不保存，新安装的默认保存。不想保存就到 设置 → 回答 关掉"保存对话记录"，已有的要在记录页逐条删除。
 
@@ -138,7 +146,7 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 ## 转写加速与本地流式
 
-设置 → 语音转写里新增了几个生产可用的选项：
+设置 → 语音转写 → 高级设置提供这些选项：
 
 - **转写模式**：`低延迟` / `均衡` / `高准确`，控制临时文字刷新频率和上下文长度。
 - **失败时自动改用**：主转写服务失败时，可以自动降级到 DeepSeek 语音识别或 OpenAI 兼容接口。
@@ -154,7 +162,7 @@ node scripts/asr-stream-server.js --host 127.0.0.1 --port 8041 \
   --api-key 你的本机key
 ```
 
-在设置里把本地流式地址填成 `ws://127.0.0.1:8041/v1/asr/stream` 即可。对于本机地址，主进程也会在开始监听时自动拉起内嵌的流式服务（端口被外部服务占用时直接连接已有服务）。
+在设置里把本地流式地址填成 `ws://127.0.0.1:8041/v1/asr/stream` 即可。对于本机地址，主进程也会在开始监听时自动拉起内嵌的流式服务（端口被外部服务占用时保留外部进程，并单独检查桥接健康）。
 
 本地流式服务的协议是持续音频流：客户端发送 `start` 后持续发送 16k 单声道 PCM16，服务端返回 `partial` / `final` / `error` / `closed`。当前桥接后端仍使用本地 Qwen3-ASR 的 HTTP 接口做滑动窗口断句；以后换成 FunASR / sherpa 等真正流式模型时，只需要替换 `src/lib/local-asr-bridge.js` 这一层。
 
@@ -205,7 +213,7 @@ npm run benchmark:asr -- --url http://127.0.0.1:8000/v1/audio/transcriptions \
 
 ```
 src/
-  main.js              主进程：悬浮窗、防录屏、快捷键、托盘、权限、DeepSeek / 转写接口
+  main.js              主进程协调：悬浮窗、防录屏、快捷键、托盘、权限、DeepSeek / 转写接口
   preload.js           安全桥接（contextIsolation + sandbox）
   renderer/            界面：助手 / 提词 / 记录 / 设置；audio.js 采集；capture-worklet.js 混音；answer-policy.js 回答切换规则
   lib/                 断句 VAD、WAV 编码、文本处理、SSE 解析、提示词（Node 和页面共用）
@@ -220,7 +228,7 @@ test/
   e2e-answers.js       端到端测试：隐藏窗口里跑真实界面，检查回答的暂存和切换、转写重试、设置实时生效
   e2e-mock.js          端到端测试：模拟 DeepSeek 接口，用 say 合成语音喂进应用（仅 macOS）
   e2e-import.js        端到端测试：往设置页拖入 PDF / Word，检查导入和保存
-  e2e-features.js      端到端测试：记录、总结、资料切换、截图提问、实时转写、语音跟随（仅 macOS）
+  e2e-features.js      端到端测试：记录、总结、资料切换、模拟截图成功/拒绝、实时转写、语音跟随（跨平台）
 ```
 
 ```bash
@@ -228,9 +236,10 @@ npm test                      # 单元测试
 node test/e2e-answers.js      # 端到端测试：回答切换等界面逻辑（不联网、不用麦克风，约 15 秒）
 node test/e2e-mock.js         # 端到端测试：转写和回答
 node test/e2e-import.js       # 端到端测试：导入背景资料
+node test/e2e-first-frame.js  # 真实主进程：浅色冷启动/重启的显示图像（无权限 mock）
 npm run asr:server             # 启动本地流式转写服务（可选）
 npm run benchmark:asr          # 转写延迟 / RTF / CER 基准
-npm run test:e2e              # 端到端测试：其余功能，各部分同时跑
+npm run test:e2e              # 跨平台 Features：确定性音频、测试宿主截图，不需要真实录屏权限
 npm run dist:mac              # 打包 macOS（Apple 芯片 arm64）
 npm run dist:mac:x64          # 打包 macOS（Intel x64）
 npm run dist:win              # 打包 Windows（x64，可以在 Mac 上交叉打包）
@@ -242,9 +251,17 @@ npm run dist:win              # 打包 Windows（x64，可以在 Mac 上交叉�
 export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/ ELECTRON_BUILDER_BINARIES_MIRROR=https://npmmirror.com/mirrors/electron-builder-binaries/
 ```
 
+Features E2E 默认明确跳过真实录屏，只在测试宿主模拟截图；运行错误/断言失败会失败，不会转成环境跳过。真实录屏需在已授权 macOS 手工执行 `QC_E2E_REAL_SCREEN=1 node test/e2e-features.js`，未授权会仅对真实录屏用例说明 SKIP；mock 结果不能代表真实验证。CI 在现有 E2E job 内实际执行 Features，聚合依赖与权限保持原样。
+
+跟随用例在真实采集/模拟 ASR 链路中检查已读范围与目标字相对引导带的几何位置，等待误差收敛到 2 像素以内，并通过字号控件验证重新换行后仍能对齐；超时会输出定位/滚动诊断并失败。跟随中修改字号或窗口大小时会重新定位当前已识别的字，无需等下一次转写。
+
+默认皮肤的文字/按钮对比度在 `test/experience.test.js` 对三种背景和悬停状态计算 AA；启动主题在阻塞脚本中先同步，再异步读设置，主窗口 backgroundColor 使用同一主题。主进程的默认设置、窗口位置、服务生命周期/诊断与渲染文本/回答改写已拆为独立可测试模块。
+
+启动 E2E 在主进程创建窗口前通过调试器注册观察，记录 ready-to-show，采集 show 和启动完成时的真实窗口图像，检查浅色背景及保存设置后的再次启动；不替换主题、IPC 或权限接口。可传入打包后的可执行文件，命令见[同身份重建说明](docs/local-rebuild.md)。PNG/JSON 和进程退出记录写入指定证据目录；截图不能证明每个中间视频帧，未签名诊断包也不能替代稳定签名、安装和 Key/TCC 验证。CI 在原有 E2E job 中增量运行源码启动测试，并保存冷启动/重启的图像、观察 JSON 与进程日志，保留所有现有门禁。
+
 ### 签名和发布
 
-`npm run dist:mac` 打的包没有正式签名。加入 Apple Developer Program 后，在钥匙串装好 "Developer ID Application" 证书，再打签名并公证的包：
+`npm run dist:mac` 打的包没有正式签名。稳定本地签名的配置方案及人工验证步骤见 [同身份重建说明](docs/local-rebuild.md)，本轮没有执行真实签名/安装/Key/TCC 验证；本地签名不自动授予更新资格。加入 Apple Developer Program 后，在钥匙串装好 "Developer ID Application" 证书，再打签名并公证的包：
 
 ```bash
 APPLE_ID=你的账号 APPLE_APP_SPECIFIC_PASSWORD=App专用密码 APPLE_TEAM_ID=团队编号 npm run dist:mac:signed

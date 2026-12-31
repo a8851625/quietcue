@@ -8,6 +8,7 @@
 // 当前桥接后端是本地 Qwen3-ASR 的 OpenAI 兼容 HTTP 接口（滑动窗口 + 断句），
 // 对 QuietCue 提供真正的持续音频流接口；以后可以替换成 FunASR/sherpa 等流式模型。
 
+const http = require('http');
 const { WebSocketServer } = require('ws');
 const { createLocalAsrBridge } = require('../src/lib/local-asr-bridge');
 const { getMode } = require('../src/lib/asr-modes');
@@ -28,7 +29,11 @@ function startServer({
   model = 'qwen3-asr',
   log = () => {},
 } = {}) {
-  const wss = new WebSocketServer({ host, port, maxPayload: 2 * 1024 * 1024 });
+  const server = http.createServer((req, res) => {
+    res.writeHead(req.url === '/health' ? 200 : 404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(req.url === '/health' ? { service: 'quietcue-asr-stream', bridge: 'ready', backend: 'not-tested' } : { error: 'not found' }));
+  });
+  const wss = new WebSocketServer({ server, maxPayload: 2 * 1024 * 1024 });
 
   wss.on('connection', (ws) => {
     let bridge = null;
@@ -69,7 +74,7 @@ function startServer({
             sensitivity: Number.isFinite(Number(msg.sensitivity)) ? Number(msg.sensitivity) : 0.5,
             partialIntervalMs: Number(msg.partialMs) || mode.streamPartialMs,
             maxTailMs: Number(msg.maxTailMs) || mode.streamMaxTailMs,
-            onEvent: (ev) => send(ev),
+            onEvent: (ev) => { send(ev); if (ev.type === 'error') log('后端转写请求失败：检查模型、认证与后端日志'); },
           });
           send({ type: 'ready' });
         } catch (err) {
@@ -112,10 +117,13 @@ function startServer({
   return new Promise((resolve, reject) => {
     const onError = (err) => reject(err);
     wss.once('error', onError);
+    server.once('error', onError);
+    server.listen(port, host);
     wss.once('listening', () => {
       wss.removeListener('error', onError);
-      const addr = wss.address();
-      log(`[quietcue-asr-stream] listening on ws://${host}:${addr.port}/v1/asr/stream -> ${qwenUrl}`);
+      server.removeListener('error', onError);
+      const addr = server.address();
+      log(`[quietcue-asr-stream] listening on ws://${host}:${addr.port}/v1/asr/stream`);
       resolve({
         wss,
         host,
@@ -129,7 +137,7 @@ function startServer({
                 /* ignore */
               }
             }
-            wss.close(() => done());
+            wss.close(() => server.close(() => done()));
           }),
       });
     });

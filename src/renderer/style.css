@@ -5,14 +5,14 @@
   --line: #2e333d;
   --text: #e7e9ee;
   --text-2: #a4aab6;
-  --text-3: #6f7684;
+  --text-3: #a0a8b8;
   --accent: #7ea6ff;
   --accent-2: #5b86f0;
   --them: #f2b35b;
   --me: #74cf9a;
   --danger: #ff6b6b;
   --strong: #ffffff;
-  --on-accent: #ffffff;
+  --on-accent: #10141d;
   --hover-line: #414857;
   --danger-bg: #3a2226;
   --danger-line: #6b3036;
@@ -28,7 +28,7 @@
   --accent-soft-hover: rgba(126, 166, 255, .2);
   --them-soft: rgba(242, 179, 91, .45);
   --drop-bg: #1e2533;
-  --read: #6f7684;
+  --read: #a0a8b8;
   --scroll-thumb: #2f3440;
   --live-dot: #ff5d5d;
   --live-ring: rgba(255, 93, 93, .18);
@@ -48,12 +48,12 @@
   --line: #d8dde6;
   --text: #1f2430;
   --text-2: #4f5869;
-  --text-3: #687285;
+  --text-3: #596273;
   --accent: #2f62d8;
-  --accent-2: #3a6de4;
-  --them: #b96a00;
-  --me: #1f8a55;
-  --danger: #c93b3b;
+  --accent-2: #2b59c7;
+  --them: #935200;
+  --me: #17663d;
+  --danger: #b62d2d;
   --strong: #10141d;
   --on-accent: #ffffff;
   --hover-line: #b7c0ce;
@@ -71,7 +71,7 @@
   --accent-soft-hover: rgba(47, 98, 216, .16);
   --them-soft: rgba(185, 106, 0, .4);
   --drop-bg: #e7eefc;
-  --read: #8993a4;
+  --read: #596273;
   --scroll-thumb: #c7ceda;
   --live-dot: #d63636;
   --live-ring: rgba(214, 54, 54, .18);
@@ -542,3 +542,19 @@ body:not(.win) .win-only { display: none; }
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* Small controls stay reachable in the compact view. */
+.titlebar { flex-wrap: wrap; height: auto; min-height: 38px; padding-top: 4px; padding-bottom: 4px; }
+.win-actions { flex-shrink: 0; }
+.answer-body { line-height: var(--answer-lh, 1.55); max-width: var(--answer-max-width, 680px); }
+.answer-foot { flex-wrap: wrap; gap: 4px; }
+.answer-nav { flex-wrap: wrap; }
+.service-log { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow: auto; font-size: 11px; }
+.hud-question { margin: 8px 12px; color: var(--them); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hud-minimal .titlebar .tabs, .hud-minimal .titlebar .status,
+.hud-minimal #panel-assist > .controls, .hud-minimal #panel-assist > .transcript,
+.hud-minimal #panel-assist > .composer, .hud-minimal .answer-foot,
+.hud-minimal .new-answer { display: none; }
+.hud-minimal .answer-body { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; flex: none; padding-top: 0; }
+.hud-minimal .answer-body p, .hud-minimal .answer-body ul, .hud-minimal .answer-body li { margin: 0; }
+.hud-minimal .answer-body { max-height: calc(var(--fs) * var(--answer-lh, 1.55) * 3 + 16px); }

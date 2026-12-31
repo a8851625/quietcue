@@ -11,7 +11,7 @@ function buildExport(settings, opts = {}) {
   const getSecret = typeof opts.getSecret === 'function' ? opts.getSecret : (k) => src[k];
   const data = {};
   for (const [k, v] of Object.entries(src)) {
-    if (k === 'bounds') continue; // 窗口位置换电脑不一定适用，不导出
+    if (k === 'bounds' || k === 'displayBounds' || k === 'serviceManualFields') continue; // 窗口位置换电脑不一定适用，不导出
     if (SECRET_KEYS.includes(k)) {
       if (includeSecrets) data[k] = String(getSecret(k) || '');
       continue;

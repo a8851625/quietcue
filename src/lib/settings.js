@@ -3,6 +3,8 @@
 
 const RANGES = {
   pauseMs: [400, 1500],
+  answerLineHeight: [1.2, 2],
+  answerMaxWidth: [280, 960],
 };
 
 const THEMES = ['dark', 'light', 'auto'];
@@ -31,10 +33,13 @@ function clampSetting(key, value) {
 function normalizeSettings(raw, defaults) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const out = { ...defaults, ...src, shortcuts: { ...defaults.shortcuts, ...(typeof src.shortcuts === 'object' ? src.shortcuts : {}) } };
-  for (const k of Object.keys(RANGES)) out[k] = clampSetting(k, Number.isFinite(out[k]) ? out[k] : defaults[k]);
+  for (const k of Object.keys(RANGES).filter(k => k in defaults)) out[k] = clampSetting(k, Number.isFinite(out[k]) ? out[k] : defaults[k]);
   if ('theme' in defaults) out.theme = normalizeTheme(out.theme);
   if ('asrMode' in defaults) out.asrMode = normalizeAsrMode(out.asrMode);
   if ('asrFallback' in defaults) out.asrFallback = normalizeAsrFallback(out.asrFallback);
+  if ('serviceManualFields' in defaults) out.serviceManualFields = String(src.serviceManualFields || '').split(',').filter(k => ['asrBaseUrl', 'asrStreamUrl', 'asrModel', 'asrProvider', 'deepseekBaseUrl', 'chatModel'].includes(k)).join(',');
+  if ('hudMinimal' in defaults) out.hudMinimal = typeof src.hudMinimal === 'boolean' ? src.hudMinimal : defaults.hudMinimal;
+  if ('displayBounds' in defaults) out.displayBounds = require('./window-state').normalizeMemory(src.displayBounds);
   // 加这个字段之前就填过 Key 的是老用户，不用再走新手引导
   if (typeof src.onboarded !== 'boolean') out.onboarded = Boolean(src.deepseekKey || src.asrKey);
   return out;

@@ -8,6 +8,7 @@ const os = require('os');
 const path = require('path');
 const http = require('http');
 const { spawn } = require('child_process');
+const WebSocket = require('ws');
 const { cjkPdf } = require('./fixtures/make-pdf');
 
 const ROOT = path.join(__dirname, '..');
@@ -54,24 +55,42 @@ function cdp(wsUrl) {
   const ws = new WebSocket(wsUrl);
   let seq = 0;
   const waiting = new Map();
-  ws.onmessage = (ev) => {
-    const msg = JSON.parse(ev.data);
+  ws.on('message', (data) => {
+    const msg = JSON.parse(String(data));
     if (msg.id && waiting.has(msg.id)) {
-      const { resolve, reject } = waiting.get(msg.id);
+      const { resolve, reject, timer } = waiting.get(msg.id);
       waiting.delete(msg.id);
+      clearTimeout(timer);
       if (msg.error) reject(new Error(msg.error.message));
       else resolve(msg.result);
     }
-  };
+  });
+  ws.on('close', () => {
+    for (const { reject, timer } of waiting.values()) {
+      clearTimeout(timer);
+      reject(new Error('应用调试连接已关闭，导入验证未完成'));
+    }
+    waiting.clear();
+  });
   const ready = new Promise((resolve, reject) => {
-    ws.onopen = resolve;
-    ws.onerror = reject;
+    const timer = setTimeout(() => { ws.terminate(); reject(new Error('调试连接超时')); }, 10000);
+    const finish = (fn, value) => { clearTimeout(timer); fn(value); };
+    ws.once('open', () => finish(resolve));
+    ws.once('error', err => finish(reject, err));
+    ws.once('close', () => finish(reject, new Error('调试连接未就绪即关闭')));
   });
   const send = async (method, params = {}) => {
     await ready;
+    if (ws.readyState !== WebSocket.OPEN) throw new Error('调试连接不可用');
     const id = ++seq;
-    ws.send(JSON.stringify({ id, method, params }));
-    return new Promise((resolve, reject) => waiting.set(id, { resolve, reject }));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        waiting.delete(id);
+        reject(new Error(`${method} 超时，导入验证未完成`));
+      }, 10000);
+      waiting.set(id, { resolve, reject, timer });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
   };
   const evaluate = async (expression) => {
     const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
@@ -111,6 +130,7 @@ async function waitFor(page, expression, timeoutMs = 15000) {
 async function main() {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'qc-e2e-import-ud-'));
   const env = { ...process.env, QC_USER_DATA: userData, QC_DEV: '1', QC_SIZE: '440,760' };
+  delete env.ELECTRON_RUN_AS_NODE;
   const args = [`--remote-debugging-port=${PORT}`];
   if (process.env.QC_NO_SANDBOX === '1') args.push('--no-sandbox');
   const child = EXE
@@ -119,6 +139,7 @@ async function main() {
   let log = '';
   child.stdout.on('data', (d) => (log += d));
   child.stderr.on('data', (d) => (log += d));
+  child.on('error', err => { log += `启动 Electron 失败：${err.message}\n`; });
 
   const results = [];
   const check = (name, ok, detail = '') => {
@@ -126,8 +147,9 @@ async function main() {
     console.log(`${ok ? '✔' : '✘'} ${name}${ok || !detail ? '' : `\n    ${detail}`}`);
   };
 
+  let page;
   try {
-    const page = cdp(await connect());
+    page = cdp(await connect());
     await waitFor(page, `!!(window.qc && document.getElementById('contextInput') && document.getElementById('contextCount').textContent)`);
 
     // 设置页：已有一段资料，再拖入三个能读的文件和一个 .doc
@@ -214,17 +236,18 @@ async function main() {
     const kept = await waitFor(page, `(() => { const v = document.getElementById('prompterEdit').value; return v.startsWith('开场白') && v; })()`);
     check('拖入讲稿保留连续空行', kept === '开场白\n\n\n\n停顿后继续', JSON.stringify(kept));
 
-    page.close();
   } catch (err) {
     check('流程跑完', false, err.stack);
     console.log(log.slice(-2000));
   } finally {
+    page?.close();
     child.kill();
   }
 
+  if (!results.length) check('至少完成一项导入断言', false, '未运行任何导入用例');
   const failed = results.filter((r) => !r.ok).length;
   console.log(`\n${results.length - failed}/${results.length} 通过；截图：${path.join(OUT, 'settings-import.png')}`);
   process.exit(failed ? 1 : 0);
 }
 
-main();
+main().catch(err => { console.error(err); process.exitCode = 1; });

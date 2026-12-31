@@ -40,6 +40,11 @@ contextBridge.exposeInMainWorld('qc', {
   localStreamPush: (id, samples, voiced) => ipcRenderer.send('asr:local-stream-push', id, samples, voiced),
   localStreamConfig: (id, opts) => ipcRenderer.send('asr:local-stream-config', id, opts),
   localStreamStop: (id) => ipcRenderer.invoke('asr:local-stream-stop', id),
+  useCloudServices: () => ipcRenderer.invoke('services:cloud'),
+  serviceStatus: () => ipcRenderer.invoke('services:status'),
+  restartService: () => ipcRenderer.invoke('services:restart'),
+  discoverServices: () => ipcRenderer.invoke('services:discover'),
+  diagnose: () => ipcRenderer.invoke('diagnostics:run'),
   getAsrMetrics: () => ipcRenderer.invoke('asr:metrics'),
   saveSession: (session) => ipcRenderer.invoke('sessions:save', session),
   saveSessionSync: (session) => ipcRenderer.sendSync('sessions:save-sync', session),
@@ -70,5 +75,6 @@ contextBridge.exposeInMainWorld('qc', {
   onShortcut: (cb) => subscribe('shortcut', cb),
   onState: (cb) => subscribe('app:state', cb),
   onTestAudio: (cb) => subscribe('test:audio', cb),
+  onServiceState: (cb) => subscribe('services:state', cb),
   onThemeSample: (cb) => subscribe('theme:sample', cb),
 });

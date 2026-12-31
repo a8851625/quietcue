@@ -2,7 +2,7 @@
 // 端到端测试：会话记录、总结、多套资料、截图提问、提前转写、实时转写、语音跟随、检查更新。
 // 本地模拟 DeepSeek、阿里云实时转写和 GitHub 接口，启动真实应用，通过调试端口操作界面。
 // 用法：node test/e2e-features.js [输出目录] [upgrade|assist|follow|realtime，省略则各部分同时跑]
-// 只能在 macOS 上跑。截图提问要求终端有屏幕录制权限，没有时只检查提示
+// 默认使用确定性音频与测试宿主截图：Linux/macOS 可运行。真实录屏单独显式启用。
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -97,7 +97,7 @@ function startMock() {
       }
       const chat = JSON.parse(body.toString());
       log.chat.push({ at: Date.now(), body: chat });
-      if (!chat.stream) return json({ choices: [{ finish_reason: 'stop', message: { content: '## 概要\n聊了上线时间。\n## 待办\n- 我：确认排期' } }] });
+      if (!chat.stream) return json({ choices: [{ finish_reason: 'stop', message: { content: '## 概要\n聊了上线时间。\n## 待办\n- 我：确认排期\n## 风险\n- 未明确提及风险' } }] });
       res.writeHead(200, { 'Content-Type': 'text/event-stream' });
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '**大约 4 到 6 周。**\n- 先确认需求' } }] })}\n\n`);
       res.end('data: [DONE]\n\n');
@@ -168,17 +168,16 @@ const setValue = (sel, v, ev = 'input') =>
   `(() => { const el = document.querySelector(${JSON.stringify(sel)}); el.value = ${JSON.stringify(v)}; el.dispatchEvent(new Event(${JSON.stringify(ev)}, { bubbles: true })); return true; })()`;
 
 function makeWav() {
-  const aiff = path.join(OUT, 'q.aiff');
   const wav = path.join(OUT, 'q.wav');
-  execFileSync('say', ['-o', aiff, `[[slnc 800]]${QUESTION}[[slnc 2500]]`]);
-  execFileSync('afconvert', ['-f', 'WAVE', '-d', 'LEI16@48000', '-c', '1', aiff, wav]);
+  require('./audio-fixture').writeSynthWav(wav, 6.5, 48000);
   return wav;
 }
 
 function launch(userData, port, wav, playAsOther) {
-  const child = spawn(require('electron'), ['.', `--remote-debugging-port=${PORT}`, '--use-fake-device-for-media-stream', '--disable-features=AudioServiceSandbox', `--use-file-for-fake-audio-capture=${wav}`], {
+  const childEnv = { ...process.env }; delete childEnv.ELECTRON_RUN_AS_NODE;
+  const child = spawn(require('electron'), [...(process.env.QC_NO_SANDBOX === '1' ? ['--no-sandbox'] : []), 'test/feature-host.js', `--remote-debugging-port=${PORT}`, '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', '--disable-features=AudioServiceSandbox', `--use-file-for-fake-audio-capture=${wav}`], {
     cwd: ROOT,
-    env: { ...process.env, QC_USER_DATA: userData, ...(playAsOther ? { QC_TEST_AUDIO: wav } : {}), QC_SIZE: '440,700', QC_POS: '60,80', QC_UPDATE_API: `http://127.0.0.1:${port}/release` },
+    env: { ...childEnv, QC_USER_DATA: userData, ...(playAsOther ? { QC_TEST_AUDIO: wav } : {}), QC_SIZE: '440,700', QC_POS: '60,80', QC_UPDATE_API: `http://127.0.0.1:${port}/release` },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.log = '';
@@ -215,7 +214,7 @@ async function partAssist({ page, child, userData, settingsFile }) {
   await page.run(click('#btnSummarize'));
   await page.until(`/聊了上线时间/.test(${text('sessionBody')})`);
   const sum = log.chat.at(-1).body;
-  check('总结请求带着转写，不带背景资料', !sum.stream && sum.messages[1].content.includes(QUESTION) && !JSON.stringify(sum).includes('旧资料'));
+  check('总结请求带着转写，不带背景资料', !sum.stream && sum.messages[0].content.includes('## 风险') && sum.messages[1].content.includes(QUESTION) && !JSON.stringify(sum).includes('旧资料'));
   await page.shot('history-detail');
   const dir = path.join(userData, 'sessions');
   const saved = readJson(path.join(dir, fs.readdirSync(dir)[0]));
@@ -250,7 +249,7 @@ async function partAssist({ page, child, userData, settingsFile }) {
     const url = Array.isArray(parts) && parts[1].image_url.url;
     check('截图提问发送 JPEG 和问题', log.chat.length === chats + 1 && /^data:image\/jpeg;base64,/.test(url) && parts[0].text.includes('图里是什么'));
     if (url) fs.writeFileSync(path.join(OUT, 'sent-screen.jpg'), Buffer.from(url.split(',')[1], 'base64'));
-  } else check('没有录屏权限时给出提示，不发请求', /权限/.test(err) && log.chat.length === chats, err);
+  } else check('模拟截图成功路径', false, err);
 
   // 收到回答后马上退出，不等自动保存
   await page.run(setValue('#askInput', '退出前的问题'));
@@ -262,10 +261,20 @@ async function partAssist({ page, child, userData, settingsFile }) {
   check('马上退出也不丢记录，且仍是同一场', all.includes('退出前的问题') && fs.readdirSync(dir).length === 1, all.join('、'));
 }
 
-// 语音跟随：假麦克风循环播放一段话，转写结果由模拟服务决定
+// 语音跟随：页面内合成音频流，经过真实采集/转写链路；不请求系统麦克风。
 async function partFollow({ page }) {
   await page.until(`window.__qcShortcut && true`); // 页面初始化完才能点
   asrText = '新手引导改成选择兴趣标签';
+  await page.run(`(() => {
+    window.QCAudio.openMic = async () => {
+      const ctx = new AudioContext(); const tone = ctx.createOscillator(); const dest = ctx.createMediaStreamDestination();
+      tone.frequency.value = 180; tone.connect(dest); tone.start(); await ctx.resume();
+      const track = dest.stream.getAudioTracks()[0]; const stop = track.stop.bind(track);
+      track.stop = () => { tone.stop(); ctx.close(); stop(); };
+      return { stream: dest.stream, fellBack: false };
+    };
+    return true;
+  })()`);
   await page.run(click('.tab[data-tab=prompter]'));
   await page.run(click('#btnPrompterEdit'));
   await page.run(setValue('#prompterEdit', SCRIPT));
@@ -273,15 +282,37 @@ async function partFollow({ page }) {
   await page.run(click('#prompterFollow'));
   check('打开跟随后隐藏速度条', await page.run(`document.getElementById('prompterFollow').checked && document.getElementById('prompterSpeedBox').hidden`));
   await page.run(click('#btnPrompterPlay'));
-  await page.until(`document.getElementById('prompterView').scrollTop > 60`, 15000);
-  await sleep(1500);
-  const line = await page.run(`(() => {
-    const view = document.getElementById('prompterView'), box = view.getBoundingClientRect();
-    const y = box.top + parseFloat(document.getElementById('prompterStage').style.getPropertyValue('--guide-top'));
-    const pos = document.caretPositionFromPoint(box.left + 60, y);
-    return view.textContent.slice(Math.max(0, pos.offset - 6), pos.offset + 6);
-  })()`);
-  check('念到的那句落在引导带上', /标签/.test(line), line);
+  // 固定横坐标的 caret 可能落在同一行的开头，字体/换行不同就读不到句末。
+  // 用实际已读范围确认 ASR 定位，并比较目标字与可见引导带的中心。
+  const at = SCRIPT.indexOf(asrText) + asrText.length;
+  const measure = `(() => {
+    const view = document.getElementById('prompterView'), node = view.firstChild;
+    const read = [...(CSS.highlights.get('qc-read') || [])][0];
+    const range = document.createRange();
+    range.setStart(node, ${at - 1}); range.setEnd(node, ${at});
+    const target = range.getBoundingClientRect(), guide = document.querySelector('.guide').getBoundingClientRect();
+    const targetY = target.top + target.height / 2, guideY = guide.top + guide.height / 2;
+    return { readAt: read?.endContainer === node ? read.endOffset : null,
+      targetY, guideY, delta: targetY - guideY, scroll: view.scrollTop,
+      targetHeight: target.height, guideHeight: guide.height, guideVisible: !document.querySelector('.guide').hidden };
+  })()`;
+  try {
+    await page.until(`(${measure}).readAt === ${at}`, 15000);
+    check('转写定位到目标字并标记已读', log.asr.length > 0);
+    // 通过真实字号控件改变换行，覆盖同一句末在不同视觉行上的情况。
+    for (const fontSize of [28, 40]) {
+      await page.run(setValue('#prompterFont', fontSize));
+      const position = await page.until(`(() => {
+        const m = ${measure};
+        return m.readAt === ${at} && m.guideVisible && m.targetHeight > 0 && m.guideHeight > 0 && m.scroll > 60 && Math.abs(m.delta) <= 2 ? m : false;
+      })()`, 15000);
+      console.log('Follow geometry:', JSON.stringify({ fontSize, expectedAt: at, ...position }));
+      check(`念到的目标字落在引导带中心（字号 ${fontSize}）`, Math.abs(position.delta) <= 2);
+    }
+  } catch (err) {
+    console.log('Follow diagnostic:', JSON.stringify({ asrRequests: log.asr.length, position: await page.run(measure), ui: await page.run(`({ status: document.getElementById('statusbar').textContent, button: document.getElementById('btnPrompterPlay').textContent })`) }));
+    throw err;
+  }
   await page.shot('follow');
   await page.run(click('#btnPrompterPlay'));
   const n = log.asr.length;
@@ -304,7 +335,27 @@ async function partRealtime({ page, userData }) {
   check('实时转写的内容也进记录', readJson(path.join(dir, fs.readdirSync(dir)[0])).lines[0].text.includes('多少人'));
 }
 
+async function partScreenDenied({ page }) {
+  await page.until(`window.__qcShortcut && true`);
+  const chats = log.chat.length;
+  await page.run(setValue('#askInput', '权限测试'));
+  await page.run(click('#btnShot'));
+  const err = await page.until(`document.querySelector('#answerBody .error')?.textContent`);
+  check('模拟录屏权限拒绝：可操作提示且不发送图片', /权限/.test(err) && log.chat.length === chats, err);
+}
+async function partRealScreen({ page }) {
+  await page.until(`window.__qcShortcut && true`);
+  const perms = await page.run('window.qc.permStatus()');
+  if (perms.screen !== 'granted') { console.log('SKIP realScreen: macOS 屏幕权限未授予；真实录屏未验证'); return; }
+  await page.run(setValue('#askInput', '真实屏幕测试'));
+  await page.run(click('#btnShot'));
+  await page.until(`/4 到 6 周/.test(${text('answerBody')})`);
+  const parts = log.chat.at(-1)?.body.messages[1].content;
+  check('真实录屏发送图片', Array.isArray(parts) && /^data:image\/jpeg;base64,/.test(parts[1].image_url.url));
+}
+
 const PARTS = {
+  screenDenied: { run: partScreenDenied, audio: false },
   upgrade: { run: partUpgrade, settings: { saveSessions: undefined } },
   assist: { run: partAssist, settings: { context: '旧资料', customPrompt: '简短' } }, // 旧版设置：单份资料，没有 profiles
   follow: { run: partFollow, audio: false },
@@ -321,7 +372,10 @@ async function partUpgrade({ page, userData }) {
 }
 
 async function runPart(name) {
-  const part = PARTS[name];
+  const part = name === 'realScreen' ? { run: partRealScreen, audio: false } : PARTS[name];
+  if (name === 'realScreen' && (process.platform !== 'darwin' || process.env.QC_E2E_REAL_SCREEN !== '1')) { console.log('SKIP realScreen: 需要 macOS 与 QC_E2E_REAL_SCREEN=1；真实录屏未验证'); return; }
+  if (name === 'screenDenied') process.env.QC_E2E_SCREEN_MODE = 'denied';
+  if (name !== 'realScreen') delete process.env.QC_E2E_REAL_SCREEN;
   const wav = makeWav();
   const { server, port } = await startMock();
   fs.mkdirSync(OUT, { recursive: true });
@@ -344,7 +398,10 @@ async function runPart(name) {
 
 // 各部分互不依赖，各开一个进程同时跑
 async function runAll() {
-  const jobs = Object.keys(PARTS).map(
+  const names = Object.keys(PARTS);
+  if (process.platform === 'darwin' && process.env.QC_E2E_REAL_SCREEN === '1') names.push('realScreen');
+  else console.log('SKIP realScreen: 默认不请求系统权限；需 macOS 与 QC_E2E_REAL_SCREEN=1，真实录屏未验证');
+  const jobs = names.map(
     (name) =>
       new Promise((done) => {
         const p = spawn(process.execPath, [__filename, path.join(OUT, name), name]);
@@ -352,14 +409,14 @@ async function runAll() {
         p.stdout.on('data', (d) => (out += d));
         p.stderr.on('data', (d) => (out += d));
         p.on('exit', (code) => {
-          if (code) failed++;
+          if (code !== 0) failed++;
           console.log(`【${name}】\n${out}`);
           done();
         });
       })
   );
   await Promise.all(jobs);
-  console.log(failed ? `${failed} 个部分没通过` : `全部通过；截图在 ${OUT}`);
+  console.log(failed ? `${failed} 个部分没通过` : `${names.length} 个可执行部分通过；真实录屏跳过情况见上方，截图在 ${OUT}`);
 }
 
 (async () => {

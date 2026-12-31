@@ -189,6 +189,9 @@
     $('btnListen').title = `开始 / 停止监听（${formatAccel(S.shortcuts && S.shortcuts.listen)}）`;
     $('btnHide').title = `隐藏窗口（${formatAccel(S.shortcuts && S.shortcuts.toggleWindow)} 再次显示）`;
     $('autoAnswer').checked = !!S.autoAnswer;
+    root.style.setProperty('--answer-lh', String(S.answerLineHeight || 1.55));
+    root.style.setProperty('--answer-max-width', `${S.answerMaxWidth || 680}px`);
+    updateHUD();
   }
 
   function showTab(tab) {
@@ -196,7 +199,9 @@
     state.activeTab = tab;
     document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
     document.querySelectorAll('.panel').forEach((p) => p.classList.toggle('active', p.id === `panel-${tab}`));
+    updateHUD();
     if (tab === 'settings') {
+      refreshServiceStatus();
       refreshPerms();
       refreshMics();
       refreshAsrMetrics();
@@ -207,8 +212,27 @@
     else stopSoundCheck();
   }
 
+  function updateHUD() {
+    const minimal = S.hudMinimal && state.activeTab === 'assist' && !onboard.step;
+    document.body.classList.toggle('hud-minimal', !!minimal);
+    $('hudQuestion').hidden = !minimal;
+    $('btnHud').textContent = minimal ? '完整' : '极简';
+  }
+  function silenceAuto() {
+    clearTimeout(state.autoTimer);
+    for (const a of state.answers) if (a.trigger === 'auto' && isActive(a)) { cancelAnswer(a); refreshAnswer(a); }
+  }
+
   function setupTabs() {
     document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => showTab(b.dataset.tab)));
+    $('btnHud').addEventListener('click', async () => { S = { ...await window.qc.setSettings({ hudMinimal: !S.hudMinimal }), ...pendingPatch }; applyLook(); syncFormValue('hudMinimal'); });
+    $('btnMute').addEventListener('click', () => { state.muted = !state.muted; if (state.muted) silenceAuto(); $('btnMute').textContent = state.muted ? '取消静默' : '静默'; });
+    $('btnPause').addEventListener('click', async () => {
+      state.paused = !state.paused;
+      if (state.paused) { state.resumeListening = state.listening || state.starting; silenceAuto(); stopListening(); leaveFollow(); stopSoundCheck(); }
+      else if (state.resumeListening) { state.resumeListening = false; await startListening(); }
+      $('btnPause').textContent = state.paused ? '继续' : '暂停';
+    });
     $('btnHide').addEventListener('click', () => window.qc.hide());
   }
 
@@ -277,8 +301,8 @@
   function missingKeys() {
     const has = (k) => Boolean(String(S[k] || '').trim());
     const out = [];
-    if (!has('deepseekKey')) out.push({ name: 'deepseekKey', label: 'DeepSeek API Key' });
-    if (S.asrProvider === 'openai' && !has('asrKey')) out.push({ name: 'asrKey', label: '转写服务 API Key' });
+    if (!has('deepseekKey') && !window.QCUI.isLocal(S.deepseekBaseUrl)) out.push({ name: 'deepseekKey', label: 'DeepSeek API Key' });
+    if (S.asrProvider === 'openai' && !has('asrKey') && !window.QCUI.isLocal(S.asrBaseUrl)) out.push({ name: 'asrKey', label: '转写服务 API Key' });
     if (isRealtime() && !has('rtUrl')) out.push({ name: 'rtUrl', label: '实时转写接口地址' });
     if (isRealtime() && !has('rtKey')) out.push({ name: 'rtKey', label: '实时转写 API Key' });
     return out;
@@ -304,6 +328,7 @@
 
   async function startListening() {
     if (state.listening || state.starting) return;
+    if (state.paused) return showStatus('先点击继续，再开始监听', 'info');
     if (blockedByOnboard()) return;
     const missing = missingKeys();
     if (missing.length) return askForKeys(missing);
@@ -1039,7 +1064,7 @@
   function scheduleAuto(delay = AUTO_DELAY_MS) {
     clearTimeout(state.autoTimer);
     state.autoTimer = setTimeout(() => {
-      if (!S.autoAnswer) return;
+      if (!S.autoAnswer || state.muted || state.paused) return;
       const q = [...state.lines].reverse().find((l) => l.who === 'them' && l.question && !l.pending);
       if (!q || q.id === state.lastAutoLineId) return;
       if (q.resolvedAt <= state.lastManualAt) return; // 手动生成时已经包含了这句
@@ -1097,7 +1122,7 @@
     return { hold, kept };
   }
 
-  async function ask({ trigger = 'manual', extra = '', shot = false } = {}) {
+  async function ask({ trigger = 'manual', extra = '', shot = false, action = '', previousAnswer = '', sourceTranscript = null } = {}) {
     // 手动生成针对的就是对方最近的话，不用再自动回答一次；输入框问的是另一件事，对方的提问照常自动回答
     if (trigger === 'manual') {
       clearTimeout(state.autoTimer);
@@ -1128,7 +1153,7 @@
       state.lastManualAt = Date.now();
       if (!isActive(answer)) return; // 等待期间被取消，或又发起了新的
     }
-    const transcript = state.lines
+    const transcript = sourceTranscript || state.lines
       .filter(isReady)
       .slice(-80)
       .map(({ who, ts, text }) => ({ who, ts, text }));
@@ -1146,14 +1171,17 @@
       answer.question = (lastThem && lastThem.text) || '';
       refreshAnswer(answer);
     }
+    answer.transcript = transcript;
     answer.sent = true;
-    await window.qc.ask({ id, transcript, extra, shot, keepId: kept.length ? kept[0].id : undefined });
+    try { await window.qc.ask({ id, transcript, extra, shot, action, previousAnswer, keepId: kept.length ? kept[0].id : undefined }); }
+    catch (_) { if (isActive(answer)) { answer.status = 'error'; answer.error = '请求失败，请重答'; refreshAnswer(answer); } }
   }
 
   function cancelAnswer(a) {
-    window.qc.cancelAsk(a.id);
-    // 还没出字的直接标记：请求可能还没发出去，等不到主进程的取消事件
-    if (a.status === 'waiting') a.status = 'cancelled';
+    a.status = a.text ? 'interrupted' : 'cancelled';
+    a.endedAt = Date.now();
+    window.qc.cancelAsk(a.id).catch(() => {});
+    queueSaveSession();
   }
 
   // 切到某一条；byUser 表示用户自己翻的，翻到旧的就停在那里，直到他翻回最新
@@ -1235,61 +1263,25 @@
       if (a.session === state.session) queueSaveSession();
       else saveSession(a.session); // 生成期间已经清空或换了一场
     }
-    if (state.answers[state.answerIdx] === a) queueRenderAnswer();
-    else renderAnswerNav();
+    if (state.answers[state.answerIdx] === a) {
+      // Completion/errors must expose actions immediately, even when a hidden
+      // window delays animation frames. Keep batching active stream updates.
+      if (isActive(a)) queueRenderAnswer();
+      else renderAnswer();
+    } else renderAnswerNav();
     trySwitchToNew();
   }
 
-  function inlineMd(s) {
-    return esc(s)
-      .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
-      .replace(/`([^`]+)`/g, '<code>$1</code>');
-  }
-
-  // plain：普通文章（会后总结），第一句不突出显示
-  function renderMarkdownLite(text, plain = false) {
-    let html = '';
-    let inList = false;
-    let first = !plain;
-    for (const raw of String(text).split('\n')) {
-      const line = raw.trim();
-      if (!line) {
-        if (inList) {
-          html += '</ul>';
-          inList = false;
-        }
-        continue;
-      }
-      const li = line.match(/^(?:[-*•]|\d+[.、)])\s+(.*)$/);
-      if (li) {
-        if (!inList) {
-          html += '<ul>';
-          inList = true;
-        }
-        html += `<li>${inlineMd(li[1])}</li>`;
-        first = false;
-        continue;
-      }
-      if (inList) {
-        html += '</ul>';
-        inList = false;
-      }
-      const h = line.match(/^#{1,6}\s+(.*)$/);
-      const content = h ? `<b>${inlineMd(h[1])}</b>` : inlineMd(line);
-      const cls = first ? 'core' : /^(可以反问|反问)[:：]/.test(line) ? 'ask-back' : '';
-      html += `<p${cls ? ` class="${cls}"` : ''}>${content}</p>`;
-      first = false;
-    }
-    if (inList) html += '</ul>';
-    return html;
-  }
+  const { renderMarkdownLite } = window.QCUI;
 
   function renderAnswerNav() {
     const n = state.answers.length;
     $('answerIndex').textContent = n ? `${state.answerIdx + 1}/${n}` : '';
     $('btnPrev').disabled = state.answerIdx <= 0;
     $('btnNext').disabled = state.answerIdx >= n - 1;
-    $('btnCopy').disabled = !(n && state.answers[state.answerIdx].text);
+    const shown = state.answers[state.answerIdx];
+    $('btnCopy').disabled = !(shown && shown.text);
+    for (const id of ['btnRetryAnswer', 'btnShortAnswer', 'btnEvidenceAnswer']) $(id).disabled = !shown?.question || isActive(shown);
     renderNewAnswerTip();
   }
 
@@ -1318,6 +1310,7 @@
     const body = $('answerBody');
     const a = state.answers[state.answerIdx];
     renderAnswerNav();
+    $('hudQuestion').textContent = a?.question || '等待当前问题';
     if (!a) {
       $('answerMeta').textContent = '';
       return;
@@ -1334,7 +1327,7 @@
     if (a.status === 'done' && a.truncated) html += '<p class="thinking">（回答太长被截断了）</p>';
     if (a.status === 'error') html += `<p class="error">出错了：${esc(a.error)}</p>`;
     body.innerHTML = html;
-    const label = { auto: '自动', manual: '手动', typed: '提问', shot: '截图' }[a.trigger] || '';
+    const label = { revision: '改写', auto: '自动', manual: '手动', typed: '提问', shot: '截图' }[a.trigger] || '';
     const q = a.question ? `「${a.question.slice(0, 26)}${a.question.length > 26 ? '…' : ''}」` : '';
     $('answerMeta').textContent = `${label} · ${clock(a.ts)} ${q}`;
     // 生成过程中不自动滚动，第一句一直在眼前；换了一条才定位：新的从顶部开始，看过的回到原来的位置
@@ -1346,6 +1339,9 @@
   }
 
   function setupAnswer() {
+    for (const [id, action] of [['btnRetryAnswer', 'retry'], ['btnShortAnswer', 'shorter'], ['btnEvidenceAnswer', 'evidence']]) {
+      $(id).addEventListener('click', () => { const payload = window.QCAnswerActions.followup(state.answers[state.answerIdx], action); if (payload) ask(payload); });
+    }
     const body = $('answerBody');
     body.addEventListener('scroll', () => {
       const a = state.answers[state.answerIdx];
@@ -1613,6 +1609,8 @@
     stage.style.setProperty('--guide-top', `${guide}px`);
     view.style.paddingTop = `${Math.max(0, Math.round(guide - fs * 0.75))}px`;
     view.style.paddingBottom = `${h - guide}px`;
+    // 字号/窗口改变会重新换行；沿用已识别的位置，不能等下一次转写才重定位。
+    if (follow.target !== null && follow.follower) follow.target = scrollTopOf(follow.follower.charIndex());
   }
 
   function renderPrompter() {
@@ -1691,6 +1689,7 @@
   const follow = { gen: 0, provider: '', follower: null, cap: null, streamId: null, timer: null, busy: false, next: null, target: null, holdUntil: 0 };
 
   function canFollow() {
+    if (state.paused) { showStatus('先点击继续，再开始跟随', 'info'); return false; }
     if (blockedByOnboard()) return false;
     const missing = missingKeys();
     if (missing.length) {
@@ -2181,6 +2180,8 @@
   async function openSession(id) {
     if (id !== history.id) resetConfirm.session();
     history.id = id;
+    history.summaryText = '';
+    $('btnCopySummary').disabled = true;
     renderSession(await window.qc.getSession(id));
   }
 
@@ -2191,7 +2192,9 @@
     $('historyDetail').hidden = false;
     $('sessionTitle').value = s.title;
     $('sessionTitle').placeholder = dateLabel(s.startedAt);
+    history.summaryText = s.summary?.text || '';
     const busy = history.busy === s.id;
+    $('btnCopySummary').disabled = busy || !history.summaryText;
     $('btnSummarize').disabled = busy || !s.lines.length;
     $('btnSummarize').textContent = busy ? '总结中…' : s.summary ? '重新总结' : '生成总结';
     const stale = s.summary && s.lines.length > s.summary.lineCount ? '<p class="thinking">总结之后又有新的对话，可以重新总结。</p>' : '';
@@ -2209,10 +2212,11 @@
     await saveSessionNow(); // 正在进行的这场，先把最新内容存下去
     history.busy = id;
     openSession(id);
-    const res = await window.qc.summarizeSession(id);
-    history.busy = null;
-    if (!res.ok) showStatus(`总结失败：${res.error}`, 'error');
-    if (history.id === id) openSession(id);
+    try {
+      const res = await window.qc.summarizeSession(id);
+      if (!res.ok) showStatus(`总结失败：${res.error}`, 'error');
+    } catch (_) { showStatus('总结失败，请重试', 'error'); }
+    finally { history.busy = null; if (history.id === id) openSession(id); }
   }
 
   async function exportSession() {
@@ -2243,6 +2247,11 @@
     $('btnHistoryBack').addEventListener('click', showHistoryList);
     $('sessionTitle').addEventListener('change', (e) => window.qc.renameSession(history.id, e.target.value));
     $('btnSummarize').addEventListener('click', summarizeSession);
+    $('btnCopySummary').addEventListener('click', async () => {
+      if (!history.id || !history.summaryText || history.busy === history.id) return;
+      try { await navigator.clipboard.writeText(history.summaryText); showStatus('已复制总结 Markdown', 'info'); }
+      catch (_) { showStatus('复制失败', 'error'); }
+    });
     $('btnExport').addEventListener('click', exportSession);
     resetConfirm.session = confirmClick($('btnSessionRemove'), removeSession);
     window.addEventListener('pagehide', saveSessionOnExit); // 退出前把最后几秒存下去
@@ -2366,17 +2375,39 @@
     }
   }
 
+  function renderServiceStatus(s) {
+    $('serviceStatus').textContent = `${s.source} · 端口 ${s.port || '未配置'} · ${s.running ? '运行中' : '未运行'} · ${s.healthy ? '桥接健康' : '健康未确认'} · 恢复 ${s.restarts} 次 · ${s.reason}`;
+    $('serviceLogs').textContent = (s.logs || []).join('\n');
+  }
+  async function refreshServiceStatus() {
+    if (!window.qc.serviceStatus) return;
+    try { renderServiceStatus(await window.qc.serviceStatus()); } catch (_) { $('serviceStatus').textContent = '状态检查失败，请检查本地服务'; }
+  }
+  async function discoverLocal(btnId, resultId) {
+    if (!window.qc.discoverServices) return;
+    const btn = $(btnId); btn.disabled = true; $(resultId).textContent = '探测中…';
+    try {
+      await savePending();
+      const res = await window.qc.discoverServices();
+      S = { ...res.settings, ...pendingPatch }; fillSettingsForm(); applyLook();
+      $(resultId).textContent = `ASR ${res.found.asr ? '已找到' : '未找到'} · LLM ${res.found.llm ? '已找到' : '未找到'}；${res.applied.length ? '已填入可用默认项' : '保留已有设置，可在高级设置手填'}`;
+      renderOnboard(); refreshServiceStatus();
+    } catch (_) { $(resultId).textContent = '探测失败，请在高级设置手填地址/模型'; }
+    finally { btn.disabled = false; }
+  }
+
   async function runTest(btnId, resultId, fn) {
     const btn = $(btnId);
     const out = $(resultId);
     btn.disabled = true;
     out.className = 'test-result';
     out.textContent = '测试中…';
-    await savePending(); // 先把还没保存的修改保存掉
-    const res = await fn();
-    out.className = 'test-result ' + (res.ok ? 'ok' : 'err');
-    out.textContent = res.message;
-    btn.disabled = false;
+    try {
+      await savePending();
+      const res = await fn();
+      out.className = 'test-result ' + (res.ok ? 'ok' : 'err'); out.textContent = res.message;
+    } catch (_) { out.className = 'test-result err'; out.textContent = '连接测试失败，请重试'; }
+    finally { btn.disabled = false; }
   }
 
   function setTransferResult(text, kind) {
@@ -2441,7 +2472,7 @@
       }
       S[el.name] = v;
       pendingPatch[el.name] = v;
-      if (el.name === 'opacity' || el.name === 'fontSize' || el.name === 'theme') applyLook();
+      if (el.name === 'opacity' || el.name === 'fontSize' || el.name === 'theme' || ['hudMinimal', 'answerLineHeight', 'answerMaxWidth'].includes(el.name)) applyLook();
       updateSettingLabels();
       flushPatch();
     };
@@ -2474,6 +2505,21 @@
     $('btnReplayGuide').addEventListener('click', () => openOnboard(1));
     $('btnQuit').addEventListener('click', () => window.qc.quit());
     $('btnTestDeepseek').addEventListener('click', () => runTest('btnTestDeepseek', 'testDeepseekResult', () => window.qc.testDeepseek()));
+    $('btnDiscover').addEventListener('click', () => discoverLocal('btnDiscover', 'discoverResult'));
+    $('btnRestartService').addEventListener('click', async () => {
+      const btn = $('btnRestartService'); btn.disabled = true;
+      try { renderServiceStatus(await window.qc.restartService()); }
+      catch (_) { showStatus('服务重启失败：检查流式地址和端口', 'error'); }
+      finally { btn.disabled = false; }
+    });
+    $('btnDiagnose').addEventListener('click', async () => {
+      const btn = $('btnDiagnose'); btn.disabled = true; $('diagnosticResult').textContent = '诊断中…';
+      try { await savePending(); const rows = await window.qc.diagnose();
+        $('diagnosticResult').innerHTML = '<ul>' + rows.map(r => `<li>${esc(r.name)} · ${r.status === 'ok' ? '正常' : r.status === 'unknown' ? '待验证' : '需处理'}：${esc(r.detail)}</li>`).join('') + '</ul>';
+        refreshServiceStatus();
+      } catch (_) { $('diagnosticResult').textContent = '诊断失败，请重试'; }
+      finally { btn.disabled = false; }
+    });
     $('btnTestAsr').addEventListener('click', () => runTest('btnTestAsr', 'testAsrResult', () => window.qc.testAsr()));
   }
 
@@ -2481,7 +2527,7 @@
   // 首次使用引导
   // -------------------------------------------------------------------------
 
-  const ONBOARD_STEPS = 4;
+  const ONBOARD_STEPS = 2;
   const ONBOARD_STEP_KEY = 'qc.onboardStep'; // 重启后回到哪一步（macOS 授权后要重启）
   const onboard = { step: 0, perms: null, timer: null }; // step 0 表示没在显示
 
@@ -2498,8 +2544,10 @@
     showTab('assist');
     $('panel-assist').classList.add('onboarding');
     $('onboard').hidden = false;
+    document.body.classList.remove('hud-minimal');
     $('obKey').value = S.deepseekKey || '';
     $('obAgree').checked = !!S.onboarded;
+    $('obMode').value = window.QCUI.isLocal(S.asrBaseUrl) || window.QCUI.isLocal(S.deepseekBaseUrl) ? 'local' : 'cloud';
     showOnboardStep(step);
   }
 
@@ -2510,6 +2558,7 @@
     localStorage.removeItem(ONBOARD_STEP_KEY);
     $('panel-assist').classList.remove('onboarding');
     $('onboard').hidden = true;
+    updateHUD();
     restoreAnswerScroll();
   }
 
@@ -2530,7 +2579,7 @@
       refreshPerms();
       onboard.timer = setInterval(refreshPerms, 2000); // 用户在系统设置里改了，这里跟着更新
     }
-    if (step === 4) {
+    if (step === 2) {
       $('obAsrName').textContent = isRealtime() ? '阿里云百炼' : S.asrProvider === 'openai' ? `你选的转写服务（${S.asrBaseUrl}）` : ' DeepSeek ';
       $('obSilence').textContent = isRealtime() ? '静音也会上传' : '静音不上传';
     }
@@ -2658,6 +2707,12 @@
       flushPatch();
       renderOnboard();
     });
+    $('obMode').addEventListener('change', async () => {
+      if ($('obMode').value === 'local') return discoverLocal('btnObDetect', 'obDetectResult');
+      try { await savePending(); S = { ...await window.qc.useCloudServices(), ...pendingPatch }; fillSettingsForm(); renderOnboard(); }
+      catch (_) { $('obDetectResult').textContent = '切换失败，请在设置中手动选择服务'; }
+    });
+    $('btnObDetect').addEventListener('click', () => discoverLocal('btnObDetect', 'obDetectResult'));
     $('btnObTest').addEventListener('click', () => runTest('btnObTest', 'obTestResult', () => window.qc.testDeepseek()));
     document.querySelectorAll('[data-grant]').forEach((btn) => btn.addEventListener('click', () => grantPerm(btn.dataset.grant)));
     $('btnObRelaunch').addEventListener('click', () => {
@@ -2675,11 +2730,7 @@
   async function resumeOnboard() {
     const saved = Number(localStorage.getItem(ONBOARD_STEP_KEY));
     if (S.onboarded && !saved) return;
-    let step = Math.min(ONBOARD_STEPS, Math.max(1, saved || 1));
-    if (step === 2 && isMac()) {
-      const st = await window.qc.permStatus();
-      if (st.mic === 'granted' && st.screen === 'granted') step = 3; // 权限已经齐了，直接试音
-    }
+    const step = Math.min(ONBOARD_STEPS, Math.max(1, saved || 1));
     if (S.onboarded) localStorage.removeItem(ONBOARD_STEP_KEY);
     openOnboard(step);
   }
@@ -2720,6 +2771,7 @@
         askShot();
         break;
       case 'windowHidden':
+        stopSoundCheck();
         leaveFollow();
         break;
       case 'openSettings':
@@ -2837,6 +2889,7 @@
     window.qc.onShortcut(onShortcut);
     window.qc.onState(onAppState);
     window.qc.onTestAudio((bytes) => playTestAudio(bytes).catch((err) => showStatus('测试音频失败：' + err.message)));
+    if (window.qc.onServiceState) window.qc.onServiceState(renderServiceStatus);
     if (window.qc.onThemeSample) {
       window.qc.onThemeSample((payload) => {
         if (!payload) return;

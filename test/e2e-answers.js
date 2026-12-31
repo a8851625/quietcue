@@ -36,12 +36,15 @@ function setupPage() {
     asrMode: 'balanced', asrStreamUrl: '', asrFallback: '',
     prompterText: '', prompterSpeed: 30, prompterFontSize: 28, onboarded: true, platform: 'darwin', shortcuts, defaultShortcuts: shortcuts,
   };
-  const T = { asks: [], cancels: [], transcribes: [], transcribeStreams: [], caps: {}, sendAi: null, sendAsr: null, saves: [], streams: [], streamOpts: [], pushed: [], stopped: [], localStreams: [], localStreamOpts: [], localPushed: [], localStopped: [] };
+  const T = { trackStops: 0, capStops: 0, asks: [], cancels: [], transcribes: [], transcribeStreams: [], caps: {}, sendAi: null, sendAsr: null, saves: [], streams: [], streamOpts: [], pushed: [], stopped: [], localStreams: [], localStreamOpts: [], localPushed: [], localStopped: [] };
   window.T = T;
   const $ = (id) => document.getElementById(id);
 
   window.qc = {
-    getSettings: async () => ({ ...settings }),
+    getSettings: async () => {
+      if (location.search.includes('firstFrame')) { await new Promise(r => setTimeout(r, 500)); settings.theme = 'light'; }
+      return { ...settings };
+    },
     setSettings: async (patch) => ({ ...Object.assign(settings, patch) }),
     exportSettings: async (opts) => {
       T.exportOpts = opts;
@@ -86,6 +89,11 @@ function setupPage() {
     },
     permStatus: async () => ({ mic: 'granted', screen: 'granted' }),
     askMic: async () => true,
+    serviceStatus: async () => ({ source: '内嵌', port: 8041, running: true, healthy: true, restarts: 0, reason: '桥接可用；后端待验证', logs: ['实例启动'] }),
+    restartService: async () => ({ source: '内嵌', port: 8041, running: true, healthy: true, restarts: 0, reason: '已重启', logs: [] }),
+    diagnose: async () => [{ name: 'ASR 后端', status: 'unknown', detail: '后端待验证' }],
+    useCloudServices: async () => ({ ...settings }),
+    discoverServices: async () => ({ settings: { ...settings }, found: { asr: false, llm: false, bridge: false }, applied: [] }),
     testDeepseek: async () => ({ ok: true, message: '正常' }),
     testAsr: async () => ({ ok: true, message: '正常' }),
     onAiEvent: (cb) => (T.sendAi = cb),
@@ -110,11 +118,13 @@ function setupPage() {
   };
 
   document.addEventListener('DOMContentLoaded', () => {
+    T.firstTheme = document.documentElement.dataset.theme;
+    T.firstBackground = getComputedStyle(document.body).backgroundColor;
     window.QCAudio = {
       openMic: async () => ({ stream: {}, fellBack: false }),
       openSystemAudio: async () => ({}),
       listMics: async () => [],
-      stopTracks: () => {},
+      stopTracks: () => { T.trackStops++; },
       StreamCapture: class {
         constructor(opts) {
           this.opts = opts;
@@ -123,8 +133,8 @@ function setupPage() {
           this.calls = [];
           T.caps[opts.who] = this;
         }
-        async start() {}
-        stop() {}
+        async start() { this.started = true; }
+        stop() { T.capStops++; this.started = false; }
         isSpeaking() {
           return this.speaking;
         }
@@ -142,6 +152,13 @@ function setupPage() {
   });
 
   T.wait = (ms) => new Promise((r) => setTimeout(r, ms));
+  T.until = async (ready, label) => {
+    const deadline = Date.now() + 5000;
+    while (!ready()) {
+      if (Date.now() >= deadline) throw new Error(`等待状态超时：${label}`);
+      await T.wait(10);
+    }
+  };
   T.settings = () => ({ ...settings });
   T.listen = async () => {
     $('btnListen').click();
@@ -207,6 +224,81 @@ function setupPage() {
 // ---------------------------------------------------------------------------
 
 const CASES = {
+  '总结复制与失败/切换状态': async () => {
+    const records = {
+      甲: { id: '甲', title: '甲', startedAt: 1, lines: [{ who: 'them', text: '需求', ts: 1 }], answers: [], summary: { text: '## 风险\n- 待核对', lineCount: 1 } },
+      乙: { id: '乙', title: '乙', startedAt: 1, lines: [{ who: 'them', text: '需求', ts: 1 }], answers: [] },
+    };
+    window.qc.listSessions = async () => Object.values(records).map(r => ({ ...r, lineCount: 1, answerCount: 0 }));
+    window.qc.getSession = async id => records[id];
+    window.qc.summarizeSession = async () => { throw new Error('测试失败'); };
+    let copied = '';
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { copied = text; } }, configurable: true });
+    document.querySelector('.tab[data-tab=history]').click(); await T.wait(50);
+    document.querySelector('[data-session="甲"]').click(); await T.wait(50); document.getElementById('btnCopySummary').click(); await T.wait(30);
+    T.check('复制原始总结 Markdown', copied === '## 风险\n- 待核对', copied);
+    document.getElementById('btnSummarize').click(); await T.wait(100);
+    T.check('失败解除忙碌状态并保留总结', !document.getElementById('btnCopySummary').disabled && T.status().includes('总结失败'));
+    document.getElementById('btnHistoryBack').click(); await T.wait(50); document.querySelector('[data-session="乙"]').click(); await T.wait(50);
+    T.check('切到无总结记录禁止复制旧总结', document.getElementById('btnCopySummary').disabled);
+  },
+  '浅色首帧': async () => { T.check('异步设置加载前第一帧已是浅色', T.firstTheme === 'light' && T.firstBackground === 'rgb(245, 246, 248)', { theme: T.firstTheme, bg: T.firstBackground }); },
+  '回答改写与迟到取消': async () => {
+    T.type('这条旧问题'); await T.until(() => T.asks.length === 1, '原提问发起');
+    const original = T.lastAsk(); T.delta(original, '**原回答**'); T.done(original);
+    await T.until(() => !document.getElementById('btnShortAnswer').disabled && document.getElementById('answerBody').textContent.includes('原回答'), '原回答完成且改写按钮可用');
+    document.getElementById('btnShortAnswer').click(); document.getElementById('btnShortAnswer').click();
+    await T.until(() => T.asks.length >= 2, '改写请求发起');
+    const revised = T.lastAsk();
+    T.check('连续点击只创建一条改写，使用旧问题', T.asks.length === 2 && revised.action === 'shorter' && revised.extra === '这条旧问题', T.asks);
+    T.delta(revised, '**简答**'); T.esc(); T.delta(revised, '不应出现的迟到文本'); T.done(revised);
+    await T.until(() => document.getElementById('answerBody').textContent.includes('已中断'), '取消状态显示');
+    T.check('取消后迟到输出不会复活', !(await T.body()).includes('迟到文本') && (await T.body()).includes('已中断'), await T.body());
+    document.getElementById('btnPrev').click(); document.getElementById('btnEvidenceAnswer').click();
+    await T.until(() => T.asks.length >= 3, '旧回答展开依据发起');
+    T.check('旧回答可展开依据，原回答保留', T.lastAsk().action === 'evidence' && T.lastAsk().previousAnswer === '**原回答**' && T.lastAsk().extra === '这条旧问题', T.asks);
+  },
+  '回答终态在动画帧暂停时立即可操作': async () => {
+    T.type('动画帧暂停的问题'); await T.until(() => T.asks.length === 1, '原提问发起');
+    const requestFrame = window.requestAnimationFrame, frames = [];
+    window.requestAnimationFrame = cb => frames.push(cb);
+    try {
+      const original = T.lastAsk(); T.delta(original, '**原回答**'); T.done(original);
+      T.check('完成立即显示全文并启用改写，不等待动画帧', !document.getElementById('btnShortAnswer').disabled && document.getElementById('answerBody').textContent.includes('原回答'));
+      document.getElementById('btnShortAnswer').click(); document.getElementById('btnShortAnswer').click();
+      T.check('动画帧暂停时连续点击仍只创建一条改写', T.asks.length === 2 && T.lastAsk().action === 'shorter', T.asks);
+      const revised = T.lastAsk(); T.delta(revised, '**简答**'); T.esc(); T.delta(revised, '迟到文本'); T.done(revised);
+      frames.forEach(cb => cb(performance.now()));
+      T.check('迟到事件和旧动画帧不复活取消请求', document.getElementById('answerBody').textContent.includes('已中断') && !document.getElementById('answerBody').textContent.includes('迟到文本'));
+      document.getElementById('btnRetryAnswer').click();
+      T.sendAi({ id: T.lastAsk().id, type: 'error', message: '测试失败' });
+      T.check('错误终态立即显示并允许重答', document.getElementById('answerBody').textContent.includes('测试失败') && !document.getElementById('btnRetryAnswer').disabled);
+    } finally { window.requestAnimationFrame = requestFrame; }
+  },
+  '两步引导与本机试音释放': async () => {
+    document.getElementById('btnReplayGuide').click(); await T.wait(30);
+    T.check('只有两个引导步骤', document.querySelectorAll('.ob-step').length === 2 && document.getElementById('obProgress').textContent === '1 / 2');
+    document.getElementById('btnObNext').click(); document.getElementById('btnObSound').click(); await T.wait(30);
+    T.check('试音不发转写或回答请求', T.transcribes.length === 0 && T.asks.length === 0);
+    document.getElementById('btnObPrev').click();
+    T.check('离开试音立即释放两个采集', T.capStops === 2, T.capStops);
+    document.getElementById('btnObNext').click(); document.getElementById('obAgree').checked = true;
+    document.getElementById('obAgree').dispatchEvent(new Event('change')); document.getElementById('btnObNext').click(); await T.wait(30);
+    T.check('须知合并后完成引导', document.getElementById('onboard').hidden && T.settings().onboarded);
+  },
+  '极简静默暂停与诊断': async () => {
+    await T.listen(); document.getElementById('btnHud').click(); await T.wait(30);
+    T.type('HUD 当前问题'); await T.wait(30); const a = T.lastAsk(); T.delta(a, '**第一行**\n- 第二行\n- 第三行'); T.done(a); await T.wait(60);
+    T.check('HUD 显示问题和三行限制，可恢复', document.body.classList.contains('hud-minimal') && document.getElementById('hudQuestion').textContent === 'HUD 当前问题' && getComputedStyle(document.getElementById('answerBody')).webkitLineClamp === '3');
+    document.getElementById('btnHud').click(); await T.wait(30); T.check('完整视图恢复', !document.body.classList.contains('hud-minimal'));
+    document.getElementById('btnMute').click(); await T.say('them', '多久上线？'); await T.wait(1400);
+    T.check('静默保留采集，停止自动回答', T.asks.length === 1 && T.capStops === 0, T.asks);
+    document.getElementById('btnPause').click(); await T.wait(30);
+    T.check('暂停释放采集且可恢复', T.capStops === 2 && document.getElementById('btnPause').textContent === '继续', T.capStops);
+    document.getElementById('btnPause').click(); await T.wait(30); T.check('继续恢复原监听', document.getElementById('statusText').textContent === '监听中');
+    document.querySelector('.tab[data-tab=settings]').click(); document.getElementById('btnDiagnose').click(); await T.wait(30);
+    T.check('诊断区与服务日志可见，不把后端未验证写正常', document.getElementById('diagnosticResult').textContent.includes('待验证') && document.getElementById('serviceLogs').textContent.includes('实例启动'));
+  },
   '暂存后安静 4 秒自动切换': async () => {
     const second = await T.holdSecond();
     T.delta(second, '**第二条回答**');
@@ -884,7 +976,7 @@ function runCases() {
       if (e.level === 'error') errors.push(e.message);
     });
     try {
-      await win.loadFile(path.join(__dirname, '..', 'src', 'renderer', 'index.html'));
+      await win.loadFile(path.join(__dirname, '..', 'src', 'renderer', 'index.html'), { query: name === '浅色首帧' ? { theme: 'light', firstFrame: '1' } : {} });
       await win.webContents.executeJavaScript('T.wait(200)');
       const run = win.webContents.executeJavaScript(`(${fn.toString()})().then(() => T.checks)`, true);
       const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('用例超时')), 40000));

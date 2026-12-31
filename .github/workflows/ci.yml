@@ -49,8 +49,27 @@ jobs:
         run: xvfb-run -a --server-args="-screen 0 1280x1024x24" node test/e2e-answers.js
       - name: E2E Import
         run: xvfb-run -a --server-args="-screen 0 1280x1024x24" node test/e2e-import.js
+      - name: E2E Startup (real main process, light cold start and restart)
+        run: xvfb-run -a --server-args="-screen 0 1280x1024x24" node test/e2e-first-frame.js "${{ runner.temp }}/quietcue-startup"
+      - name: Preserve startup observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: startup-observations
+          path: |
+            ${{ runner.temp }}/quietcue-startup/cold/*.png
+            ${{ runner.temp }}/quietcue-startup/cold/frames.json
+            ${{ runner.temp }}/quietcue-startup/cold/process.log
+            ${{ runner.temp }}/quietcue-startup/cold/exit.json
+            ${{ runner.temp }}/quietcue-startup/restart/*.png
+            ${{ runner.temp }}/quietcue-startup/restart/frames.json
+            ${{ runner.temp }}/quietcue-startup/restart/process.log
+            ${{ runner.temp }}/quietcue-startup/restart/exit.json
       - name: E2E Mock ASR
         run: xvfb-run -a --server-args="-screen 0 1280x1024x24" node test/e2e-mock.js
+
+      - name: E2E Features (deterministic audio and screen fixtures)
+        run: xvfb-run -a --server-args="-screen 0 1280x1024x24" node test/e2e-features.js
 
   gate-passed:
     name: Gate / Gate Passed (aggregated)
