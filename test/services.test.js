@@ -21,6 +21,35 @@ test('桥接健康仅证明桥接，独立 mock 后端，不把占用端口当�
   assert.equal((await manager.ensure()).healthy, false); await manager.restart(); await manager.close();
   assert.equal((await fetch(`http://127.0.0.1:${other.address().port}/health`)).status, 200);
 });
+test('占用端口的空值/非对象/错误协议响应返回可操作的健康失败', async t => {
+  let body = 'null';
+  const other = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(body);
+  });
+  await new Promise(r => other.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => other.close(r)));
+  const port = other.address().port;
+  const url = `ws://127.0.0.1:${port}/v1/asr/stream`;
+  for (const value of [null, [], [{ service: 'quietcue-asr-stream' }], 'quietcue-asr-stream', 1, true, {}, { service: null }, { service: 'another-service' }]) {
+    body = JSON.stringify(value);
+    const health = await bridgeHealth(fetch, url);
+    assert.equal(health.ok, false, body);
+    assert.match(health.reason, /检查.*地址|端口|协议/, body);
+  }
+  body = 'not JSON';
+  assert.equal((await bridgeHealth(fetch, url)).ok, false);
+  body = 'null';
+  const manager = createServiceManager({ start: startServer, fetcher: fetch, options: () => ({ key: url, url, host: '127.0.0.1', port }) });
+  t.after(() => manager.close());
+  const state = await manager.ensure();
+  assert.equal(state.running, false); assert.equal(state.healthy, false);
+  assert.equal(state.port, port); assert.match(state.reason, /端口|协议|占用/);
+  const rows = await diagnose({ settings: createDefaults().DEFAULTS, permissions: { mic: 'granted', screen: 'unknown' }, secretErrors: [], keyPresent: {}, localState: state, testAsr: async () => {}, testLlm: async () => {} });
+  assert.match(rows.find(r => r.name === '流式端口/实例').detail, /端口|协议|占用/);
+  await manager.restart(); await manager.close();
+  assert.equal(await (await fetch(`http://127.0.0.1:${port}/health`)).text(), 'null', '外部进程仍提供原响应');
+});
 test('内嵌实例有界恢复、关闭与手动重启；不会关闭外部进程', async () => {
   let starts = 0, closed = 0, current;
   const opts = { key: 'same', url: 'ws://127.0.0.1:8041/x', port: 8041 };
@@ -83,6 +112,23 @@ test('本机发现有限候选、自动填默认项、保留手工覆盖；认�
   assert.equal(cloud.deepseekBaseUrl, DEFAULTS.deepseekBaseUrl); assert.equal(cloud.asrProvider, 'deepseek');
   assert.deepEqual(cloudModePatch({ ...DEFAULTS, deepseekBaseUrl: 'https://example.org' }, DEFAULTS), {});
   assert.match((await probeJson(async () => ({ ok: false, status: 401 }), 'http://localhost/x')).reason, /认证/);
+});
+test('发现时忽略非法模型响应，继续有限候选且不误填默认设置', async () => {
+  const { DEFAULTS } = createDefaults();
+  for (const data of [null, [], [{ data: [{ id: 'qwen3-asr' }] }], 'models', 1, true, {}, { data: null }, { data: {} }, { data: [null, [], 1, { id: 42 }, { id: '' }, { id: '  ' }] }]) {
+    const seen = [];
+    const found = await discoverServices(async url => {
+      seen.push(url);
+      return { ok: true, json: async () => url.includes(':1234/') ? { data: [null, { id: 42 }, { id: 'local-chat' }] } : data };
+    });
+    assert.equal(seen.length, 4); assert.equal(new Set(seen).size, 4);
+    assert.equal(found.asr, null, JSON.stringify(data)); assert.equal(found.bridge, false);
+    assert.deepEqual(found.llm, { kind: 'llm', base: 'http://127.0.0.1:1234/v1', model: 'local-chat' });
+    assert.deepEqual(discoveryPatch(found, DEFAULTS, DEFAULTS), { deepseekBaseUrl: found.llm.base, chatModel: 'local-chat' });
+  }
+  const failed = await discoverServices(async () => ({ ok: true, json: async () => { throw new SyntaxError('not JSON'); } }));
+  assert.deepEqual(failed, { asr: null, llm: null, bridge: false });
+  assert.deepEqual(discoveryPatch(failed, DEFAULTS, DEFAULTS), {});
 });
 test('诊断标明权限/解密/后端未验证，不包含密钥', async () => {
   const settings = createDefaults().DEFAULTS;

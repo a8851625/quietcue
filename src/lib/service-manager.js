@@ -5,11 +5,15 @@ function isLoopback(raw) {
   try { return ['http:', 'https:', 'ws:', 'wss:'].includes(new URL(raw).protocol) && ['localhost', '127.0.0.1', '[::1]'].includes(new URL(raw).hostname); }
   catch (_) { return false; }
 }
+function isRecord(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
 async function probeJson(fetcher, url, key = '') {
   try {
     const res = await fetcher(url, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(2500), redirect: 'error' });
     if (!res.ok) return { ok: false, reason: `HTTP ${res.status}${[401, 403].includes(res.status) ? '：检查密钥/认证' : '：检查地址和服务'}` };
     const data = await res.json();
+    // Both health and model endpoints require an object. A reachable unrelated
+    // service may return valid JSON null, arrays or primitives on this port.
+    if (!isRecord(data)) return { ok: false, reason: '响应不符合服务协议：检查端口占用和服务地址' };
     return { ok: true, data };
   } catch (_) { return { ok: false, reason: '连接失败或超时：启动服务并检查端口/地址' }; }
 }
@@ -90,7 +94,7 @@ async function discoverServices(fetcher) {
   ];
   const rows = await Promise.all(candidates.map(async ([kind, base]) => {
     const res = await probeJson(fetcher, `${base}/models`);
-    const models = res.ok && Array.isArray(res.data.data) ? res.data.data.map(m => m && m.id).filter(m => typeof m === 'string' && m.length < 200) : [];
+    const models = res.ok && Array.isArray(res.data.data) ? res.data.data.map(m => isRecord(m) ? m.id : null).filter(m => typeof m === 'string' && m.trim().length > 0 && m.length < 200) : [];
     const model = models.find(m => kind === 'asr' ? /asr|whisper|sensevoice/i.test(m) : !/asr|whisper|sensevoice/i.test(m));
     return model ? { kind, base, model } : null;
   }));
