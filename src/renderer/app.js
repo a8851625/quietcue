@@ -269,8 +269,8 @@
     const cap = new window.QCAudio.StreamCapture({
       who,
       stream,
-      sensitivity: S.vadSensitivity,
-      maxSilenceMs: S.pauseMs,
+      sensitivity: effectiveScene().vadSensitivity,
+      maxSilenceMs: effectiveScene().pauseMs,
       earlyMs: (who === 'them' || streamingProvider()) && !listeningRealtime() && !listeningLocalStream() ? EARLY_MS : 0, // 对方一停顿就先转写；本地流式也给自己做提前转写
       onEarly,
       onAudio: (samples) => pushLive(who, samples),
@@ -320,8 +320,8 @@
 
   // 监听中改这些不会马上生效，要重新开始监听
   function listenSettings() {
-    const { captureMic, captureSystem, micDeviceId, asrProvider, asrStreamUrl, asrMode } = S;
-    return { captureMic, captureSystem, micDeviceId, asrProvider, asrStreamUrl, asrMode };
+    const { captureMic, captureSystem, micDeviceId, asrProvider, asrStreamUrl, asrMode, asrAdapter, asrEngineUrl } = S;
+    return { captureMic, captureSystem, micDeviceId, asrProvider, asrStreamUrl, asrMode, asrAdapter, asrEngineUrl };
   }
 
   const listeningRealtime = () => state.listenSources.asrProvider === 'realtime';
@@ -344,6 +344,7 @@
     state.listening = true;
     state.localStreamDown = false;
     state.streamDegraded = false;
+    sceneSelector.reset(); detectedScene = 'default'; noiseLevels.length = 0;
     for (const who of ['them', 'me']) {
       partial[who].failures = 0;
       partial[who].cancel = null;
@@ -426,7 +427,15 @@
     else startListening();
   }
 
+  const noiseLevels = [];
+  let lastNoiseCheck = 0;
   function onLevel(who, level, thr, speaking) {
+    if (who === 'them' && !speaking) {
+      noiseLevels.push(level > thr * 0.6 ? 1 : 0); if (noiseLevels.length > 100) noiseLevels.shift();
+      if (noiseLevels.length === 100 && Date.now() - lastNoiseCheck >= 1000) {
+        lastNoiseCheck = Date.now(); observeScene({ noiseRatio: noiseLevels.reduce((a, b) => a + b, 0) / noiseLevels.length });
+      }
+    }
     drawMeter($(who === 'them' ? 'meterThem' : 'meterMe'), level, speaking);
     if (who === 'me') {
       const them = state.captures.them;
@@ -463,11 +472,24 @@
     return isLocalOpenAi(provider);
   }
 
+  const sceneSelector = window.QCScenes.createSceneSelector();
+  let detectedScene = 'default';
+  function effectiveScene() { return window.QCScenes.resolveScene(S, detectedScene); }
+  function observeScene(cues) {
+    const next = sceneSelector.observe(S, cues);
+    if (next === detectedScene) return;
+    detectedScene = next;
+    const effective = effectiveScene();
+    for (const cap of Object.values(state.captures)) {
+      cap.setSensitivity(effective.vadSensitivity); cap.setMaxSilence(effective.pauseMs);
+    }
+    const mode = AsrModes.getMode(effective.asrMode);
+    for (const ch of Object.values(live)) if (ch?.kind === 'local' && ch.id) window.qc.localStreamConfig?.(ch.id, { pauseMs: effective.pauseMs, sensitivity: effective.vadSensitivity, partialMs: mode.streamPartialMs, maxTailMs: mode.streamMaxTailMs });
+    updateSettingLabels();
+  }
   function currentMode() {
-    const name = (state.listenSources && state.listenSources.asrMode) || S.asrMode;
-    return AsrModes
-      ? AsrModes.getMode(name)
-      : { partialIntervalMs: 700, partialTailMs: 12000, partialMinMs: 450, partialTimeoutMs: 8000, streamPartialMs: 800, streamMaxTailMs: 12000 };
+    const name = effectiveScene().scene === 'default' ? (state.listenSources?.asrMode || S.asrMode) : effectiveScene().asrMode;
+    return AsrModes.getMode(name);
   }
 
   function localStreamUrl() {
@@ -783,6 +805,7 @@
     if (isNoise(line.text) || (line.who === 'me' && isEchoOfThem(line))) return removeLine(line);
     line.pending = false;
     line.resolvedAt = Date.now();
+    observeScene({ text: line.text, who: line.who });
     if (line.who === 'them') {
       line.question = isQuestion(line.text);
       dropEchoesOf(line);
@@ -791,7 +814,10 @@
     queueSaveSession();
     // 补转写旧的一句时，不要拿它换掉用户正在看的回答
     const stale = retrying && (!state.listening || Date.now() - line.ts - line.durationMs > RETRY_FRESH_MS);
-    if (line.question && S.autoAnswer && !stale) scheduleAuto();
+    const effective = effectiveScene();
+    const decision = window.QCAutoTrigger.evaluateTrigger(line, { policy: S.autoTrigger === 'conservative' ? S.autoTrigger : effective.trigger || S.autoTrigger, scene: effective.scene, recent: state.lines });
+    line.autoEligible = decision.trigger;
+    if (line.question && line.autoEligible && S.autoAnswer && !stale) scheduleAuto();
   }
 
   // -------------------------------------------------------------------------
@@ -830,10 +856,10 @@
     live[who] = ch;
     let res;
     if (local) {
-      const modeName = (state.listenSources && state.listenSources.asrMode) || S.asrMode;
+      const modeName = effectiveScene().asrMode;
       res =
         typeof window.qc.localStreamStart === 'function'
-          ? await window.qc.localStreamStart(who, { mode: modeName, pauseMs: S.pauseMs, sensitivity: S.vadSensitivity })
+          ? await window.qc.localStreamStart(who, { mode: modeName, pauseMs: effectiveScene().pauseMs, sensitivity: effectiveScene().vadSensitivity, language: effectiveScene().asrLanguage })
           : { ok: false, error: '当前版本不支持本地流式' };
     } else {
       res = await window.qc.asrStreamStart(who, { watch: !ch.stalled });
@@ -869,6 +895,7 @@
 
   // 后面不会再有结果了，半句话就按已经出来的文字算
   function dropLiveLine(ch) {
+    if (ch.line && ch.error) ch.line.unconfirmed = true;
     if (ch.line) finishLiveLine(ch, ch.line.partial, Date.now());
   }
 
@@ -910,6 +937,8 @@
       ch.openedAt = Date.now();
       reconnecting.delete(ev.who);
       if (!reconnecting.size) hideStatusIf(reconnectNotice);
+    } else if (ev.type === 'status') {
+      if (ev.message) showStatus(ev.message, 'info');
     } else if (ev.type === 'error') {
       if (!ev.recoverable) ch.error = ev.message;
       if (ev.stalled) ch.stalled = true;
@@ -952,7 +981,7 @@
     ch.line.partial = ev.final ? text : mergePartialText(ch.line.partial, text);
     ch.line.createdAt = Date.now(); // 还在出字，不算"转写太久没回来"
     if (!ev.final) return renderTranscript();
-    const endAt = ev.endMs ? ch.startedAt + ev.endMs : Date.now() - S.pauseMs; // 停顿这么久才会断句
+    const endAt = ev.endMs ? ch.startedAt + ev.endMs : Date.now() - effectiveScene().pauseMs;
     const left = ch.audio.filter((a) => a.at >= endAt); // 转完的不用再补传
     // 转完了一句才算真的恢复。只出半句不算：那可能只是补传的内容，否则会没完没了地重连、重复计费
     if (left.length < ch.audio.length) ch.retries = 0;
@@ -1065,8 +1094,10 @@
     clearTimeout(state.autoTimer);
     state.autoTimer = setTimeout(() => {
       if (!S.autoAnswer || state.muted || state.paused) return;
-      const q = [...state.lines].reverse().find((l) => l.who === 'them' && l.question && !l.pending);
+      const q = [...state.lines].reverse().find((l) => l.who === 'them' && l.question && l.autoEligible !== false && !l.pending);
       if (!q || q.id === state.lastAutoLineId) return;
+      const effective = effectiveScene();
+      if (!window.QCAutoTrigger.evaluateTrigger(q, { policy: S.autoTrigger === 'conservative' ? S.autoTrigger : effective.trigger || S.autoTrigger, scene: effective.scene, recent: state.lines }).trigger) return;
       if (q.resolvedAt <= state.lastManualAt) return; // 手动生成时已经包含了这句
       const them = state.captures.them;
       const busy = (them && them.isSpeaking()) || pendingThemLines().length > 0;
@@ -1076,7 +1107,8 @@
       // 手动那条和正在念的那条都还在生成，先等其中一条结束，不丢掉这个提问
       if (planAnswer('auto').kept.length > 1) return scheduleAuto(500);
       state.lastAutoLineId = q.id;
-      ask({ trigger: 'auto' });
+      q.autoAnswered = true;
+      ask({ trigger: 'auto', extra: q.text });
     }, delay);
   }
 
@@ -1173,7 +1205,7 @@
     }
     answer.transcript = transcript;
     answer.sent = true;
-    try { await window.qc.ask({ id, transcript, extra, shot, action, previousAnswer, keepId: kept.length ? kept[0].id : undefined }); }
+    try { await window.qc.ask({ id, transcript, extra, shot, action, previousAnswer, history: state.answers.filter(a => a !== answer && a.status === 'done').slice(-8).map(a => ({ text: a.text })), keepId: kept.length ? kept[0].id : undefined }); }
     catch (_) { if (isActive(answer)) { answer.status = 'error'; answer.error = '请求失败，请重答'; refreshAnswer(answer); } }
   }
 
@@ -1237,6 +1269,9 @@
     const a = state.answers.find((x) => x.id === ev.id);
     if (!isActive(a)) return;
     switch (ev.type) {
+      case 'budget':
+        showStatus('上下文已按预算裁剪，当前问题完整保留', 'info');
+        return;
       case 'delta':
         a.text += ev.text;
         a.status = 'streaming';
@@ -1479,7 +1514,7 @@
   // 背景资料导入
   // -------------------------------------------------------------------------
 
-  const CONTEXT_AI_LIMIT = 30000; // 和 lib/prompt.js 里发给 AI 的上限一致
+  const contextAiLimit = () => Number.isFinite(S.contextMaxChars) ? Math.max(0, Math.min(100000, Math.floor(S.contextMaxChars))) : 30000;
   const CONTEXT_STORE_LIMIT = 200000; // 和主进程保存设置时的上限一致
   const IMPORT_MAX_BYTES = 30 * 1024 * 1024;
   const IMPORT_MAX_FILES = 20;
@@ -1491,10 +1526,10 @@
   function renderContextCount() {
     const el = $('contextCount');
     const n = String(S.context || '').trim().length;
-    const over = n > CONTEXT_AI_LIMIT;
+    const over = n > contextAiLimit();
     el.textContent = over
-      ? `${fmtNum(n)} 字，超出 ${fmtNum(CONTEXT_AI_LIMIT)} 的部分 AI 看不到`
-      : `${fmtNum(n)} / ${fmtNum(CONTEXT_AI_LIMIT)} 字`;
+      ? `${fmtNum(n)} 字，超出 ${fmtNum(contextAiLimit())} 的部分 AI 看不到`
+      : `${fmtNum(n)} / ${fmtNum(contextAiLimit())} 字`;
     el.classList.toggle('over', over);
   }
 
@@ -1565,10 +1600,10 @@
       const names = files.length <= 3 ? files.map((f) => f.name).join('、') : `${files.length} 个文件`;
       lines.push({ text: `已导入 ${names}，共 ${fmtNum(r.added)} 字`, kind: 'ok' });
       if (r.cut) lines.push({ text: `资料超过 ${fmtNum(CONTEXT_STORE_LIMIT)} 字，后面的部分没有保存`, kind: 'err' });
-      if (r.beforeLen >= CONTEXT_AI_LIMIT) {
-        lines.push({ text: `原有资料已满 ${fmtNum(CONTEXT_AI_LIMIT)} 字，新导入的内容 AI 看不到，请删减前面的内容`, kind: 'err' });
-      } else if (r.total > CONTEXT_AI_LIMIT) {
-        lines.push({ text: `总字数超过 ${fmtNum(CONTEXT_AI_LIMIT)}，最后约 ${fmtNum(r.total - CONTEXT_AI_LIMIT)} 字 AI 看不到`, kind: 'err' });
+      if (r.beforeLen >= contextAiLimit()) {
+        lines.push({ text: `原有资料已满 ${fmtNum(contextAiLimit())} 字，新导入的内容 AI 看不到，请删减前面的内容`, kind: 'err' });
+      } else if (r.total > contextAiLimit()) {
+        lines.push({ text: `总字数超过 ${fmtNum(contextAiLimit())}，最后约 ${fmtNum(r.total - contextAiLimit())} 字 AI 看不到`, kind: 'err' });
       }
     }
     for (const err of errors) lines.push({ text: err.name ? `${err.name}：${err.error}` : err.error, kind: 'err' });
@@ -1954,6 +1989,8 @@
   }
 
   function updateSettingLabels() {
+    const effective = effectiveScene();
+    $('sceneHint').textContent = `当前：${window.QCScenes.PRESETS[effective.scene]?.label || '沿用当前设置'} · 停顿 ${effective.pauseMs}ms · ${effective.asrMode}。手动场景优先；自动线索不足时沿用设置。`;
     $('sensValue').textContent = Math.round((S.vadSensitivity || 0) * 100) + '%';
     $('pauseValue').textContent = `${((S.pauseMs || 700) / 1000).toFixed(2).replace(/0$/, '')} 秒`;
     $('opacityValue').textContent = Math.round((S.opacity || 1) * 100) + '%';
@@ -2290,17 +2327,22 @@
   }
 
   function onSettingsChanged(patch) {
+    if ('asrScene' in patch) { sceneSelector.reset(); detectedScene = 'default'; }
     applyLook();
     updateSettingLabels();
-    if ('vadSensitivity' in patch) {
-      for (const cap of Object.values(state.captures)) cap.setSensitivity(S.vadSensitivity);
+    const effective = effectiveScene();
+    const sceneChanged = 'asrScene' in patch;
+    if ('contextMaxChars' in patch) renderContextCount();
+    if ('vadSensitivity' in patch || sceneChanged) {
+      for (const cap of Object.values(state.captures)) cap.setSensitivity(effective.vadSensitivity);
     }
-    if ('pauseMs' in patch) {
-      for (const cap of Object.values(state.captures)) cap.setMaxSilence(S.pauseMs);
+    if ('pauseMs' in patch || sceneChanged) {
+      for (const cap of Object.values(state.captures)) cap.setMaxSilence(effective.pauseMs);
     }
-    if (('vadSensitivity' in patch || 'pauseMs' in patch) && typeof window.qc.localStreamConfig === 'function') {
+    if (('vadSensitivity' in patch || 'pauseMs' in patch || sceneChanged) && typeof window.qc.localStreamConfig === 'function') {
       for (const ch of Object.values(live)) {
-        if (ch && ch.kind === 'local' && ch.id) window.qc.localStreamConfig(ch.id, { pauseMs: S.pauseMs, sensitivity: S.vadSensitivity });
+        const mode = AsrModes.getMode(effective.asrMode);
+        if (ch && ch.kind === 'local' && ch.id) window.qc.localStreamConfig(ch.id, { pauseMs: effective.pauseMs, sensitivity: effective.vadSensitivity, partialMs: mode.streamPartialMs, maxTailMs: mode.streamMaxTailMs });
       }
     }
     if (!missingKeys().length) hideStatusIf(keyNotice);
@@ -2313,7 +2355,7 @@
 
   function readField(el) {
     if (el.type === 'checkbox') return el.checked;
-    if (el.type === 'range') return Number(el.value);
+    if (el.type === 'range' || el.type === 'number') return Number(el.value);
     return el.value;
   }
 

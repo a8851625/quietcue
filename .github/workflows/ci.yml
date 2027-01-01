@@ -27,6 +27,8 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+      - name: Streaming adapter, scene triggers, budget and corpus regression (mock only)
+        run: node --test test/asr-adapter.test.js test/asr-regression.test.js test/scenes-trigger.test.js test/prompt-budget.test.js
 
   e2e:
     name: Gate / E2E

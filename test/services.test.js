@@ -10,7 +10,7 @@ const { createDefaults } = require('../src/lib/default-settings');
 test('桥接健康仅证明桥接，独立 mock 后端，不把占用端口当健康', async t => {
   const srv = await startServer({ port: 0 }); t.after(() => srv.close());
   const url = `ws://127.0.0.1:${srv.port}/v1/asr/stream`;
-  assert.deepEqual(await bridgeHealth(fetch, url), { ok: true });
+  assert.deepEqual(await bridgeHealth(fetch, url), { ok: true, engine: { adapter: 'qwen', streaming: false, input: 'pcm16', recognition: 'not-tested', protocol: 'REST snapshots', reachable: null } });
   const health = await (await fetch(`http://127.0.0.1:${srv.port}/health`)).json();
   assert.equal(health.backend, 'not-tested');
   const other = http.createServer((req, res) => res.end('{}'));

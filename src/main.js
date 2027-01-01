@@ -25,6 +25,7 @@ const { createSSEParser } = require('./lib/sse');
 const { createTranscriptionCollector } = require('./lib/transcribe-stream');
 const { createAsrMetrics } = require('./lib/asr-metrics');
 const { getMode } = require('./lib/asr-modes');
+const { resolveScene } = require('./lib/scenes');
 const { validateAsrStreamUrl } = require('./lib/asr-stream-url');
 const { openLocalAsrStream } = require('./lib/local-asr-stream');
 const { startServer: startLocalStreamServer } = require('../scripts/asr-stream-server');
@@ -931,9 +932,9 @@ function sanitizeAsk(payload) {
     ? p.transcript
         .slice(-200)
         .filter((l) => l && typeof l.text === 'string')
-        .map((l) => ({ who: l.who === 'me' ? 'me' : 'them', text: l.text.slice(0, 2000), ts: Number(l.ts) || Date.now() }))
+        .map((l) => ({ who: l.who === 'me' ? 'me' : 'them', text: l.text, ts: Number(l.ts) || Date.now() }))
     : [];
-  return { transcript, extra: typeof p.extra === 'string' ? p.extra.slice(0, 4000) : '', shot: p.shot === true, action: ['retry', 'shorter', 'evidence'].includes(p.action) ? p.action : '', previousAnswer: typeof p.previousAnswer === 'string' ? p.previousAnswer.slice(0, 4000) : '' };
+  return { transcript, history: Array.isArray(p.history) ? p.history.slice(-8).map(h => ({ text: String(h?.text || '').slice(0, 4000) })) : [], extra: typeof p.extra === 'string' ? p.extra : '', shot: p.shot === true, action: ['retry', 'shorter', 'evidence'].includes(p.action) ? p.action : '', previousAnswer: typeof p.previousAnswer === 'string' ? p.previousAnswer.slice(0, 4000) : '' };
 }
 
 const CONNECT_TIMEOUT_MS = 25000;
@@ -957,11 +958,18 @@ async function askStream(id, payload) {
   };
 
   try {
-    const { transcript, extra, shot, action, previousAnswer } = sanitizeAsk(payload);
+    const { transcript, extra, shot, action, previousAnswer, history } = sanitizeAsk(payload);
     const { context, customPrompt } = profiles.activeOf(settings);
     const image = shot ? await captureScreen() : '';
     if (ctrl.signal.aborted) return send({ type: 'cancelled' });
-    const messages = buildMessages({ transcript, context, customPrompt, extra, image, action, previousAnswer });
+    const messages = buildMessages({ transcript, context, customPrompt, extra, image, action, previousAnswer, history,
+      budgetTokens: settings.contextBudgetTokens, contextMaxChars: settings.contextMaxChars,
+      transcriptMaxChars: settings.transcriptMaxChars, replyTokens: settings.thinking ? 4000 : 1200,
+      onBudget: metrics => {
+        console.info('[context-budget]', JSON.stringify(metrics));
+        if (metrics.truncated) send({ type: 'budget', metrics });
+      },
+    });
     arm(CONNECT_TIMEOUT_MS, `连接超时（${CONNECT_TIMEOUT_MS / 1000} 秒没有响应）`);
     const res = await net.fetch(`${deepseekBase()}/chat/completions`, {
       method: 'POST',
@@ -1105,7 +1113,8 @@ function realtimeOptions() {
   if (!key) throw new Error('还没填实时转写的 API Key（设置页）');
   const bad = checkStreamUrl(url);
   if (bad) throw new Error(bad);
-  return { url, key, model: settings.rtModel || DEFAULTS.rtModel, language: settings.asrLanguage, pauseMs: settings.pauseMs };
+  const effective = resolveScene(settings);
+  return { url, key, model: settings.rtModel || DEFAULTS.rtModel, language: effective.asrLanguage, pauseMs: effective.pauseMs };
 }
 
 function startAsrStream(who, watch) {
@@ -1151,8 +1160,8 @@ function localStreamTarget() {
   if (u.protocol !== 'ws:') return null;
   const host = u.hostname === '[::1]' ? '::1' : u.hostname === 'localhost' ? '127.0.0.1' : u.hostname;
   const port = Number(u.port) || 80;
-  return { host, port, url: raw, qwenUrl: `${trimSlash(settings.asrBaseUrl)}/audio/transcriptions`, apiKey: getSecret('asrKey'), model: settings.asrModel,
-    key: `${raw}|${settings.asrBaseUrl}|${settings.asrModel}|${getSecret('asrKey')}` };
+  return { host, port, url: raw, qwenUrl: `${trimSlash(settings.asrBaseUrl)}/audio/transcriptions`, apiKey: getSecret('asrKey'), model: settings.asrModel, adapter: settings.asrAdapter, engineUrl: settings.asrEngineUrl,
+    key: `${settings.asrAdapter}|${settings.asrEngineUrl}|${raw}|${settings.asrBaseUrl}|${settings.asrModel}|${getSecret('asrKey')}` };
 }
 const localService = services.createServiceManager({ start: startLocalStreamServer, fetcher: (...args) => net.fetch(...args), options: localStreamTarget, onState: s => sendToRenderer('services:state', s) });
 const ensureEmbeddedLocalServer = () => localService.ensure();
@@ -1162,15 +1171,16 @@ function localStreamOptions(opts = {}) {
   if (!url) throw new Error('还没填本地流式地址（设置页）');
   const bad = validateAsrStreamUrl(url);
   if (bad) throw new Error(bad);
-  const mode = getMode(opts && opts.mode ? opts.mode : settings.asrMode);
+  const effective = resolveScene(settings);
+  const mode = getMode(opts && opts.mode ? opts.mode : effective.asrMode);
   const merged = {
     url,
     token: getSecret('asrKey'),
     model: settings.asrModel || 'qwen3-asr',
-    language: settings.asrLanguage,
+    language: effective.asrLanguage,
     mode: mode.name,
-    pauseMs: settings.pauseMs,
-    sensitivity: settings.vadSensitivity,
+    pauseMs: effective.pauseMs,
+    sensitivity: effective.vadSensitivity,
     ...(opts && typeof opts === 'object' ? opts : {}),
   };
   return { ...merged, mode: mode.name, partialMs: mode.streamPartialMs, maxTailMs: mode.streamMaxTailMs };
@@ -1182,9 +1192,13 @@ function startLocalAsrStream(who, opts = {}) {
     const send = (ev) => sendToRenderer('asr:event', { id, who, ...ev });
     const stream = openLocalAsrStream({
       ...localStreamOptions(opts),
-      onStart: () => {
+      onStatus: status => {
+        if (status.degraded) asrMetrics.bump('fallbacks');
+        send({ type: 'status', message: status.message });
+      },
+      onStart: info => {
         asrMetrics.bump('wsConnects');
-        send({ type: 'started' });
+        send({ type: 'started', adapter: info.adapter, capabilities: info.capabilities });
       },
       onText: (t) => {
         if (t.final) asrMetrics.bump('finalEvents');
@@ -1219,7 +1233,7 @@ async function testLocalStream() {
       },
       onText: () => {},
       onError: (message) => (error = message),
-      onClose: () => (started ? resolve('桥接连接正常（Qwen 后端请用一键诊断验证）') : reject(new Error(error || '连接被关闭'))),
+      onClose: () => (started ? resolve('桥接/引擎握手正常（真实识别请单独验证）') : reject(new Error(error || '连接被关闭'))),
     });
   });
 }
@@ -1415,7 +1429,7 @@ function applySettingSideEffects(changed) {
     setTimeout(() => win && win.setAlwaysOnTop(true, 'screen-saver'), 200);
   }
   if ('shortcuts' in changed) registerShortcuts();
-  if (['asrStreamUrl', 'asrBaseUrl', 'asrModel', 'asrKey'].some(k => k in changed)) localService.ensure().catch(() => {});
+  if (['asrStreamUrl', 'asrBaseUrl', 'asrModel', 'asrKey', 'asrAdapter', 'asrEngineUrl'].some(k => k in changed)) localService.ensure().catch(() => {});
 }
 
 function applySettingsPatch(patch) {
@@ -1467,6 +1481,11 @@ function applySettingsPatch(patch) {
         changed[k] = true;
       }
     }
+  }
+  const normalized = normalizeSettings(settings, DEFAULTS);
+  for (const k of ['asrScene', 'autoTrigger', 'asrAdapter', 'asrEngineUrl']) {
+    if (normalized[k] !== settings[k]) changed[k] = true;
+    settings[k] = normalized[k];
   }
   return changed;
 }
@@ -1680,7 +1699,7 @@ function setupIpc() {
   });
   ipcMain.on('asr:local-stream-config', (e, id, opts) => {
     const stream = fromApp(e) && localStreams.get(id);
-    if (stream && opts && typeof opts === 'object') stream.configure({ pauseMs: opts.pauseMs, sensitivity: opts.sensitivity });
+    if (stream && opts && typeof opts === 'object') stream.configure({ pauseMs: opts.pauseMs, sensitivity: opts.sensitivity, partialMs: opts.partialMs, maxTailMs: opts.maxTailMs });
   });
   handle('asr:local-stream-stop', (_e, id) => {
     const stream = localStreams.get(id);

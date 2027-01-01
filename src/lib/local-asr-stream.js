@@ -6,7 +6,7 @@ const { floatToPcm16 } = require('./asr-stream');
 const { validateAsrStreamUrl } = require('./asr-stream-url');
 
 const START_TIMEOUT_MS = 8000;
-const FINISH_TIMEOUT_MS = 6000;
+const FINISH_TIMEOUT_MS = 20000;
 const MAX_QUEUE_BYTES = 16000 * 2 * 30;
 
 function openLocalAsrStream({
@@ -22,6 +22,7 @@ function openLocalAsrStream({
   WebSocketImpl = globalThis.WebSocket,
   onStart = () => {},
   onText = () => {},
+  onStatus = () => {},
   onError = () => {},
   onClose = () => {},
 }) {
@@ -90,10 +91,10 @@ function openLocalAsrStream({
   ws.addEventListener('error', () => close('本地流式连接失败，检查地址和本地流式服务'));
   ws.addEventListener('close', () => {
     if (state === 'closed') return;
-    close(state === 'finishing' ? '' : '本地流式连接断开了');
+    close(state === 'finishing' ? '本地流式收尾前断开，最终结果未确认' : '本地流式连接断开了');
   });
   ws.addEventListener('message', (e) => {
-    if (typeof e.data !== 'string') return;
+    if (state === 'closed' || typeof e.data !== 'string') return;
     let msg;
     try {
       msg = JSON.parse(e.data);
@@ -104,13 +105,20 @@ function openLocalAsrStream({
     if (msg.type === 'ready' && state === 'connecting') {
       clearTimeout(timer);
       state = 'running';
-      for (const chunk of queue) ws.send(chunk);
+      try {
+        for (const chunk of queue) {
+          if ((ws.bufferedAmount || 0) + chunk.length > MAX_QUEUE_BYTES) return close('本地流式音频背压超过 30 秒');
+          ws.send(chunk);
+        }
+      } catch (_) { return close('本地流式发送失败'); }
       queue = [];
       queued = 0;
-      onStart();
-    } else if (msg.type === 'partial') {
+      onStart(msg);
+    } else if (msg.type === 'status') {
+      onStatus(msg);
+    } else if (msg.type === 'partial' && state !== 'connecting') {
       onText({ text: String(msg.text || ''), final: false, beginMs: Number(msg.beginMs) || 0, endMs: Number(msg.endMs) || 0 });
-    } else if (msg.type === 'final' || msg.type === 'commit') {
+    } else if ((msg.type === 'final' || msg.type === 'commit') && state !== 'connecting') {
       onText({ text: String(msg.text || ''), final: true, beginMs: Number(msg.beginMs) || 0, endMs: Number(msg.endMs) || 0 });
     } else if (msg.type === 'error') {
       close(String(msg.message || '本地流式转写失败'));
@@ -125,24 +133,25 @@ function openLocalAsrStream({
       if (!samples || !samples.length) return;
       const chunk = floatToPcm16(samples);
       if (state === 'running') {
-        ws.send(chunk);
+        if ((ws.bufferedAmount || 0) + chunk.length > MAX_QUEUE_BYTES) return close('本地流式音频背压超过 30 秒');
+        try { ws.send(chunk); } catch (_) { close('本地流式发送失败'); }
         return;
       }
       queue.push(chunk);
       queued += chunk.length;
-      while (queued > MAX_QUEUE_BYTES) queued -= queue.shift().length;
+      if (queued > MAX_QUEUE_BYTES) close('本地流式音频队列超过 30 秒');
     },
     finish() {
       if (state === 'connecting') return close();
       if (state !== 'running') return;
       state = 'finishing';
-      ws.send(JSON.stringify({ type: 'finish' }));
-      timer = setTimeout(() => close(), FINISH_TIMEOUT_MS);
+      try { ws.send(JSON.stringify({ type: 'finish' })); } catch (_) { return close('本地流式收尾发送失败'); }
+      timer = setTimeout(() => close('本地流式收尾超时'), FINISH_TIMEOUT_MS);
     },
     configure(opts = {}) {
       if (state !== 'running') return;
       try {
-        ws.send(JSON.stringify({ type: 'config', pauseMs: opts.pauseMs, sensitivity: opts.sensitivity }));
+        ws.send(JSON.stringify({ type: 'config', pauseMs: opts.pauseMs, sensitivity: opts.sensitivity, partialMs: opts.partialMs, maxTailMs: opts.maxTailMs }));
       } catch (_) {
         /* ignore */
       }

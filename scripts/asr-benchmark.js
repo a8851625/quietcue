@@ -8,7 +8,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
-const { wavDurationMs, cer, summarize } = require('../src/lib/bench');
+const { runRegression, transcribeWs, hash } = require('../src/lib/asr-regression');
 const { createSSEParser } = require('../src/lib/sse');
 const { createTranscriptionCollector } = require('../src/lib/transcribe-stream');
 
@@ -18,8 +18,8 @@ function parseArgs(argv) {
     const a = argv[i];
     if (!a.startsWith('--')) continue;
     const key = a.slice(2);
-    if (key === 'stream') {
-      out.stream = true;
+    if (key === 'stream' || key === 'no-realtime') {
+      out[key] = true;
       continue;
     }
     const val = argv[i + 1];
@@ -46,7 +46,7 @@ function multipart(fields, file, boundary) {
 
 async function transcribeFile({ url, key, model, language, stream, filePath, fileData }) {
   const started = performance.now();
-  let firstDeltaMs = 0;
+  let firstDeltaMs = null;
   const boundary = '----QuietCueBench' + Math.random().toString(16).slice(2);
   const fields = { model, response_format: 'json' };
   if (stream) fields.stream = 'true';
@@ -55,21 +55,20 @@ async function transcribeFile({ url, key, model, language, stream, filePath, fil
   const res = await fetch(url, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${key}`,
+      ...(key ? { Authorization: `Bearer ${key}` } : {}),
       'Content-Type': `multipart/form-data; boundary=${boundary}`,
     },
     body,
     signal: AbortSignal.timeout(60000),
   });
   if (!res.ok) {
-    const detail = (await res.text()).slice(0, 200);
-    throw new Error(`HTTP ${res.status} ${detail}`);
+    throw new Error(`HTTP ${res.status}：检查服务/认证`);
   }
   const type = String(res.headers.get('content-type') || '').toLowerCase();
   let text = '';
   if (type.includes('text/event-stream')) {
-    const collector = createTranscriptionCollector(() => {
-      if (!firstDeltaMs) firstDeltaMs = Math.round(performance.now() - started);
+    const collector = createTranscriptionCollector((_delta, full) => {
+      if (firstDeltaMs === null && full) firstDeltaMs = Math.round(performance.now() - started);
     });
     const parser = createSSEParser((data) => collector.onData(data));
     const reader = res.body.getReader();
@@ -81,74 +80,44 @@ async function transcribeFile({ url, key, model, language, stream, filePath, fil
     }
     parser.push(decoder.decode());
     parser.end();
+    if (collector.error) throw new Error(collector.error);
     text = collector.text;
   } else {
     const json = await res.json();
     text = typeof json.text === 'string' ? json.text : '';
   }
-  return { text, latencyMs: Math.round(performance.now() - started), firstDeltaMs: firstDeltaMs || Math.round(performance.now() - started) };
+  return { text, latencyMs: performance.now() - started, firstDeltaMs, finalLatencyMs: performance.now() - started };
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const url = args.url || 'http://127.0.0.1:8000/v1/audio/transcriptions';
+  const transport = args.transport || 'rest';
+  if (!['rest', 'ws'].includes(transport)) throw new Error('transport 必须为 rest 或 ws');
+  const url = args.url || (transport === 'ws' ? 'ws://127.0.0.1:8041/v1/asr/stream' : 'http://127.0.0.1:8000/v1/audio/transcriptions');
   const key = args.key || process.env.QWEN_API_KEY || process.env.ASR_API_KEY || '';
+  let manifest, baseDir;
+  if (args.manifest) {
+    manifest = JSON.parse(fs.readFileSync(args.manifest, 'utf8')); baseDir = path.dirname(path.resolve(args.manifest));
+  } else {
+    const files = String(args.files || '').split(',').filter(Boolean);
+    if (!files.length) throw new Error('请提供 --manifest 或 --files（逐文件参考请使用 manifest）');
+    baseDir = process.cwd();
+    manifest = { files: files.map(file => ({ path: file, reference: args.reference || '', source: 'legacy --files input', license: 'user supplied', tags: ['legacy'], sha256: fs.existsSync(file) ? hash(fs.readFileSync(file)) : null })) };
+  }
+  const thresholds = args.thresholds ? JSON.parse(fs.readFileSync(args.thresholds, 'utf8')) : {};
+  const baseline = args.baseline ? JSON.parse(fs.readFileSync(args.baseline, 'utf8')) : null;
   const model = args.model || 'qwen3-asr';
-  const language = args.language || '';
-  const runs = Math.max(1, Number(args.runs) || 1);
-  const stream = Boolean(args.stream);
-  const ref = args.reference || '';
-  const defaultSample = path.join(os.homedir(), 'models/sensevoice-small/tests/sample.wav');
-  const files = (args.files ? args.files.split(',') : [defaultSample]).map((p) => p.trim()).filter(Boolean);
-  if (!key) {
-    console.error('缺少 --key 或 QWEN_API_KEY');
-    process.exit(2);
-  }
-  if (!files.length) {
-    console.error('没有输入文件');
-    process.exit(2);
-  }
-  const latencies = [];
-  const rtf = [];
-  let failures = 0;
-  let lastText = '';
-  for (const file of files) {
-    if (!fs.existsSync(file)) {
-      console.error('文件不存在：', file);
-      failures++;
-      continue;
-    }
-    const data = fs.readFileSync(file);
-    const durationMs = wavDurationMs(data);
-    for (let i = 0; i < runs; i++) {
-      try {
-        const r = await transcribeFile({ url, key, model, language, stream, filePath: file, fileData: data });
-        lastText = r.text;
-        latencies.push(r.latencyMs);
-        if (durationMs) rtf.push(r.latencyMs / durationMs);
-        console.log(
-          `${path.basename(file)} #${i + 1}: ${r.latencyMs}ms 首字 ${r.firstDeltaMs}ms 时长 ${durationMs}ms RTF ${
-            durationMs ? (r.latencyMs / durationMs).toFixed(3) : '-'
-          } -> ${JSON.stringify(r.text.slice(0, 80))}`
-        );
-      } catch (err) {
-        failures++;
-        console.error(`${path.basename(file)} #${i + 1} 失败: ${err.message}`);
-      }
-    }
-  }
-  const s = summarize(latencies);
-  const rtAvg = rtf.length ? rtf.reduce((a, b) => a + b, 0) / rtf.length : 0;
-  console.log(
-    `\n汇总：成功 ${latencies.length} 失败 ${failures} 延迟 avg ${s.avg}ms p50 ${s.p50}ms p95 ${s.p95}ms max ${s.max}ms` +
-      (rtf.length ? ` · RTF avg ${rtAvg.toFixed(3)}` : '')
-  );
-  if (lastText) console.log(`最后一次结果：${lastText}`);
-  if (ref && lastText) console.log(`CER：${(cer(lastText, ref) * 100).toFixed(1)}%`);
-  process.exit(failures ? 1 : 0);
+  const chunkMs = args['chunk-ms'] === undefined ? 100 : Number(args['chunk-ms']);
+  const mode = args.mode || 'balanced';
+  const report = await runRegression({ manifest, baseDir, runs: args.runs === undefined ? 1 : Number(args.runs), thresholds, baseline,
+    conditions: { transport, model, mode, chunkMs, stream: Boolean(args.stream), engine: args.engine || 'UNMEASURED', engineVersion: args['engine-version'] || 'UNMEASURED', modelVersion: args['model-version'] || 'UNMEASURED', realtime: transport === 'ws' && !args['no-realtime'], language: args.language || '', hardware: { platform: os.platform(), arch: os.arch(), cpu: os.cpus()[0]?.model, memory: os.totalmem() } },
+    command: process.argv.slice(2).map((v, i, arr) => arr[i - 1] === '--key' ? '[REDACTED]' : v),
+    recognize: transport === 'ws' ? input => transcribeWs({ ...input, url, key, model, mode, language: args.language || input.file.language || '', expectAdapter: ['funasr', 'qwen'].includes(args.engine) ? args.engine : '', chunkMs, realtime: !args['no-realtime'] }) : input => transcribeFile({ ...input, url, key, model, language: args.language || input.file.language || '', stream: Boolean(args.stream) }),
+  });
+  const output = JSON.stringify(report, null, 2);
+  if (args.output) fs.writeFileSync(args.output, output + '\n');
+  console.log(output);
+  process.exitCode = report.exitCode;
 }
-
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (require.main === module) main().catch(err => { console.error(err.message); process.exitCode = 1; });
+module.exports = { parseArgs, transcribeFile, main };

@@ -25,7 +25,7 @@ function healthUrl(raw) {
 }
 async function bridgeHealth(fetcher, raw) {
   const res = await probeJson(fetcher, healthUrl(raw));
-  return res.ok && res.data.service === 'quietcue-asr-stream' ? { ok: true } : { ok: false, reason: res.reason || '端口被其他服务占用或不支持健康协议：检查流式地址' };
+  return res.ok && res.data.service === 'quietcue-asr-stream' ? { ok: true, engine: res.data.engine } : { ok: false, reason: res.reason || '端口被其他服务占用或不支持健康协议：检查流式地址' };
 }
 function createServiceManager({ start, fetcher, options, intervalMs = 10000, onState = () => {} }) {
   let owned = null, config = null, pending = Promise.resolve(), stopped = false, timer = null;
@@ -70,7 +70,7 @@ function createServiceManager({ start, fetcher, options, intervalMs = 10000, onS
     }
     health ||= await bridgeHealth(fetcher, next.url);
     const exhausted = !owned && !health.ok && startAttempted && restarts >= maxRestarts;
-    state = { source: owned ? '内嵌' : '外部/端口占用', running: Boolean(owned || health.ok), healthy: health.ok, port: next.port, restarts, reason: exhausted ? '自动恢复达到上限：修复后点击重启内嵌服务' : health.reason || '桥接可用；后端需单独测试' };
+    state = { source: owned ? '内嵌' : '外部/端口占用', running: Boolean(owned || health.ok), healthy: health.ok, port: next.port, restarts, engine: health.engine, reason: exhausted ? '自动恢复达到上限：修复后点击重启内嵌服务' : health.reason || (health.engine?.adapter === 'funasr' ? `FunASR ${health.engine.reachable ? '连接可达' : '不可达，将降级'}；能力按配置声明；真实识别未验证` : '桥接可用；后端需单独测试') };
     onState(snapshot()); return snapshot();
   }
   function ensure() {
