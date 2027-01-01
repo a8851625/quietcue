@@ -390,7 +390,13 @@ const CASES = {
     const [typed, auto] = T.asks;
     T.check('提问前一刻对方的问题没丢', T.asks.length === 2 && auto.keepId === typed.id, { asks: T.asks.length });
     T.delta(typed, '**开场白**');
-    T.check('显示的仍是输入框那条', (await T.body()).includes('开场白'), await T.body());
+    // 隐藏窗口的动画帧可能晚于固定等待；断言和详情使用同一份可见正文。
+    let body;
+    await T.until(() => {
+      body = document.getElementById('answerBody').textContent;
+      return body.includes('开场白');
+    }, '输入框回答正文渲染');
+    T.check('显示的仍是输入框那条', body.includes('开场白'), body);
     await T.say('them', '那你们多久能上线？');
     await T.wait(1300);
     T.check('生成期间的新提问也没丢，且不打断输入框那条', T.asks.length === 3 && T.lastAsk().keepId === typed.id && !T.cancels.includes(typed.id), {
