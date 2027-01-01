@@ -44,7 +44,7 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 ## 第一次使用
 
 1. 打开后窗口在屏幕右上角，会显示两步引导：选择云端/本地模式（云端 Key 在 [platform.deepseek.com](https://platform.deepseek.com) 获取；本地模式探测服务）→ 测试麦克风/系统声音并确认使用须知。权限说明与重启恢复保留；试音可跳过，须知必须勾选。以后想再看，点 设置 → 最下面的"重新查看引导"。
-2. 可选：准备"背景资料"，AI 回答会优先参考。可以直接粘贴，也可以点 **导入文件** 选择简历、项目文档（txt / md / docx / pdf，可多选），或者把文件拖到设置页。导入的内容带着文件名接在已有资料后面，可以随时删改。只有前 3 万字会发给 AI，超出时字数会变色提醒。不同公司、不同会议可以各建一套"背景资料方案"，在设置页或助手页切换。
+2. 可选：准备"背景资料"，AI 回答会优先参考。可以直接粘贴，也可以点 **导入文件** 选择简历、项目文档（txt / md / docx / pdf，可多选），或者把文件拖到设置页。导入的内容带着文件名接在已有资料后面，可以随时删改。默认最多发送前 3 万字符，超出时字数会变色提醒；设置中的上下文预算可调整上限，实际发送还受总预算约束。不同公司、不同会议可以各建一套"背景资料方案"，在设置页或助手页切换。
 3. 回到 **助手** 页，点 **开始监听**。云端服务没填 Key 时会带你去填写；本机无认证服务可不填 Key。
 
 试音只在本机看音量，不上传声音，离开那一步就停止采集。
@@ -164,14 +164,56 @@ node scripts/asr-stream-server.js --host 127.0.0.1 --port 8041 \
 
 在设置里把本地流式地址填成 `ws://127.0.0.1:8041/v1/asr/stream` 即可。对于本机地址，主进程也会在开始监听时自动拉起内嵌的流式服务（端口被外部服务占用时保留外部进程，并单独检查桥接健康）。
 
-本地流式服务的协议是持续音频流：客户端发送 `start` 后持续发送 16k 单声道 PCM16，服务端返回 `partial` / `final` / `error` / `closed`。当前桥接后端仍使用本地 Qwen3-ASR 的 HTTP 接口做滑动窗口断句；以后换成 FunASR / sherpa 等真正流式模型时，只需要替换 `src/lib/local-asr-bridge.js` 这一层。
+本地流式协议保持兼容：客户端发送 `start` 后持续发送 16k 单声道 PCM16，服务端返回 `ready` / `partial` / `final` / `error` / `closed`，可选 `status` 给出降级原因。`src/lib/asr-adapter.js` 统一 `ready / pushPcm16 / finish / cancel / setOptions` 生命周期；`qwen` adapter 保留 REST 快照方式，`funasr` adapter 将每个 PCM 块直接送入外部引擎，不重传整段 WAV。
 
-转写基准（延迟、RTF、CER）：
+使用真流式时，先在本机单独部署支持 **FunASR 2pass WebSocket** 的服务及其 online/offline/VAD 模型（例如官方 [FunASR](https://github.com/modelscope/FunASR) 的 websocket runtime）。服务必须支持 `mode=2pass`、二进制 PCM、`2pass-online` 增量文字、`2pass-offline` 最终文字；推荐输出 `timestamp` 与 `wav_name`。引擎/模型版本与启动参数由部署者记录，模型和 Python/C++ runtime 不安装进 QuietCue。
 
 ```bash
-npm run benchmark:asr -- --url http://127.0.0.1:8000/v1/audio/transcriptions \
-  --key 你的本机key --files a.wav,b.wav --runs 3 --stream --reference "参考文字"
+node scripts/asr-stream-server.js --adapter funasr --engine-url ws://127.0.0.1:10095 \
+  --qwen-url http://127.0.0.1:8000/v1/audio/transcriptions
 ```
+
+也可以在设置里选择“内嵌桥接引擎 → FunASR”，填写引擎地址和本地流式地址，再重新监听。引擎地址支持 ws/wss，不接受 URL 用户名/密码；需要认证的外部服务请在本机部署兼容的认证代理。`ASR_ADAPTER`、`FUNASR_URL` 可供独立服务使用。FunASR 低延迟/均衡/高准确对应 5/10/15 个 60ms 帧的 chunk 策略。语言与模型级 VAD 由外部模型决定；应用场景 VAD/停顿管理采集状态及 REST 断句，不会把不受支持的调参字段伪装成引擎能力。
+
+连接/协议/结果超时且尚未输出文字时，最多缓存 30 秒 PCM，明确提示后退回 Qwen；已输出文字后断连不重放整段音频，停止本路并交给客户端降级，未确认的半句可手动参考但不会自动触发回答。最终结果优先，旧会话/迟到 partial/重复 final 隔离；每路独立且队列有界，REST 请求取消/超时并按单并发排队。结束后等待 offline 结果及短暂收尾窗口，兼容不同服务器的 `is_final` 标志语义。`GET /health` 区分桥接可用、配置的引擎能力和握手可达；握手成功不证明真实识别，也不证明该端口确实实现了声明的协议。
+
+### 场景与自动回答
+
+“使用场景”提供会议（保守触发、900ms）、面试（低延迟、600ms）、嘈杂环境（低灵敏度、1100ms）、单人演讲（高准确、1200ms）。默认“沿用当前设置”保留原 VAD、停顿、语言和模式。手动场景优先，监听中切换会更新采集与桥接 partial 策略；语言仍沿用手动设置。自动选择只使用本地音量/转写关键词，三个一致线索且距上次切换至少 10 秒才切换，线索不足维持原选择；重新监听重置推断。
+
+自动回答保留“只答对方”与回声/噪声过滤，并过滤主持串场、反问、自述、明确向其他人发问、过期/重复/未确认文字。会议与保守策略要求更明确的受问对象，`你呢？` 仍可触发。转写无法确定真实说话人身份；多人受问对象不清时需手动提问。翻阅、说话后 4 秒暂存、取消、静默/暂停和手动重答规则继续有效。
+
+### 上下文预算
+
+设置可调整总估算预算（默认 48,000，含回答预留）、背景上限（默认 30,000 字符）和转写上限（默认 6,000 字符）。优先保留当前问题/手动提问、系统指令与截图，再分配自定义要求、最近转写、背景、改写旧回答和历史回答；旧回答明确标注为参考而非事实。每个 UTF-16 字符按一个估算 token，计入消息开销、每张截图 1,100 和实际回答上限（1,200 或思考模式 4,000）；这是保守估算，不能替代模型 tokenizer 或费用计量。
+
+总量不足时优先裁剪低优先级内容、保留最近转写。当前问题/截图/必要指令本身超限会明确报错，不会静默缩短当前问题。发生裁剪时界面提示，`[context-budget]` 日志只记预算/估算量/逐来源丢弃字符数，不记录资料正文。新增设置与原设置一样经过归一化，可导出/导入并在重启后保留。
+
+### 音频回归（本机或自托管）
+
+`test/fixtures/asr-corpus.example.json` 是**不含录音的清单模板**，覆盖中英/混合、口音、噪声、断句、单人/会议/演讲标签。复制到本机语料目录，补入获得授权的 16k 单声道 PCM16 WAV、逐文件参考、唯一 id、来源和授权，替换全部 `REPLACE`；准备脚本检查格式并填入 SHA256。音频、私有清单和报告留在本机，不提交仓库或安装包。
+
+```bash
+node scripts/asr-corpus.js local-input.json local-manifest.json
+# 真流式：送入速度按音频时长，默认每 100ms 一块
+npm run benchmark:asr -- --transport ws --manifest local-manifest.json \
+  --url ws://127.0.0.1:8041/v1/asr/stream --engine funasr \
+  --engine-version YOUR_RUNTIME_VERSION --model-version YOUR_MODEL_REVISION \
+  --runs 3 --thresholds local-thresholds.json --output local-report.json
+# REST/SSE 兜底；Key 使用 QWEN_API_KEY 或 ASR_API_KEY 环境变量
+npm run benchmark:asr -- --manifest local-manifest.json --stream \
+  --url http://127.0.0.1:8000/v1/audio/transcriptions --runs 3 --output local-rest-report.json
+# 同条件基线（语料哈希、版本、硬件、参数和 runs 必须一致）
+npm run benchmark:asr -- --transport ws --manifest local-manifest.json \
+  --engine funasr --engine-version YOUR_RUNTIME_VERSION --model-version YOUR_MODEL_REVISION \
+  --runs 3 --thresholds local-thresholds.json --baseline local-baseline.json
+```
+
+门槛文件是指标到最大值的 JSON，例如 `{"cer":0.15,"failureRate":0,"firstDeltaMs.p95":1500,"finalLatencyMs.p95":2500,"rtf.avg":1.5,"delta.cer":0.02}`。这些数字仅示范配置，**未经真实模型验证，不是产品性能承诺**；`delta.*` 是相对基线的最大退化。缺指标/不兼容基线/超门槛/失败尝试均非零退出。没有门槛或基线时明确 `UNMEASURED`，不声称质量通过。WS 可用 `--chunk-ms 50` 改块大小、`--no-realtime` 测快速送入；改变参数后不能直接与原基线比较。
+
+JSON 报告含逐文件/标签分组/全量 CER（按参考字符数加权）、首字/最终延迟 p50/p95、RTF 和完整尝试数的失败率；缺音频、空结果和哈希不匹配都计为失败。首字相对首个有效 PCM 块（分块粒度）；最终延迟相对音频送完，RTF 包含连接和实时送入等待。REST/SSE 首字/最终延迟相对上传开始，JSON-only 首字未测；两种传输口径不能混用。报告记录 head SHA、命令（Key 隐去）、语料哈希、引擎/模型版本、CPU/内存、重复次数与退出码；WS 会记录实际 adapter，指定引擎发生降级则失败。
+
+hosted CI 的单测与 E2E 使用生成的确定性音频和可控 mock 服务，验证协议、调参、裁剪与报告工具，不运行真实模型。真实 FunASR/Qwen3、私有语料与基线质量回归、真实麦克风/系统声音、TCC/录屏和签名/公证/发布均为 **MANUAL_PENDING**，在已授权本机或自托管环境按上述命令补充证据，不以 mock 报告替代。
 
 ---
 

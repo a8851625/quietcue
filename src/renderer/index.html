@@ -232,6 +232,12 @@
             <option value="realtime">阿里云百炼实时转写（边说边出字，另需 Key）</option>
           </select>
         </label>
+        <label class="field"><span>使用场景</span><select name="asrScene">
+          <option value="default">沿用当前设置</option><option value="auto">自动判断</option>
+          <option value="meeting">会议</option><option value="interview">面试</option>
+          <option value="noisy">嘈杂环境</option><option value="presentation">单人演讲</option>
+        </select></label>
+        <p class="hint" id="sceneHint">自动判断使用本地音量与转写线索；手动场景优先。</p>
         <details><summary>高级设置（地址、模型、模式）</summary>
         <div id="asrOpenaiFields">
           <label class="field"><span>Base URL</span><input name="asrBaseUrl" spellcheck="false" placeholder="https://api.siliconflow.cn/v1" /></label>
@@ -247,6 +253,9 @@
             <label class="field"><span>语言（可空）</span><input name="asrLanguage" spellcheck="false" placeholder="zh" /></label>
           </div>
           <label class="field"><span>本地流式地址（可选）</span><input name="asrStreamUrl" spellcheck="false" placeholder="ws://127.0.0.1:8041/v1/asr/stream" /></label>
+          <label class="field"><span>内嵌桥接引擎</span><select name="asrAdapter"><option value="qwen">Qwen REST 快照</option><option value="funasr">FunASR 真流式（外部服务）</option></select></label>
+          <label class="field"><span>FunASR 引擎地址</span><input name="asrEngineUrl" spellcheck="false" placeholder="ws://127.0.0.1:10095" /></label>
+          <p class="hint">模型由外部服务管理；引擎修改后重新监听生效。</p>
           <p class="hint">填了本地流式服务地址后优先走持续音频流；连接失败自动退回上面的兼容接口。</p>
         </div>
         <div class="row2">
@@ -267,6 +276,7 @@
             </select>
           </label>
         </div>
+        <label class="field"><span>自动回答策略</span><select name="autoTrigger"><option value="balanced">均衡</option><option value="conservative">保守（明确问向你）</option></select></label>
         <p class="hint" id="asrMetricsHint"></p>
         <div id="asrRealtimeFields">
           <label class="field"><span>接口地址</span><input name="rtUrl" spellcheck="false" placeholder="wss://业务空间ID.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference" /></label>
@@ -403,6 +413,13 @@
       </fieldset>
 
       <fieldset>
+        <legend>上下文预算</legend>
+        <label class="field"><span>总预算（估算 token，含回答预留）</span><input type="number" name="contextBudgetTokens" min="4096" max="128000" /></label>
+        <label class="field"><span>背景字数上限</span><input type="number" name="contextMaxChars" min="0" max="100000" /></label>
+        <label class="field"><span>转写字数上限</span><input type="number" name="transcriptMaxChars" min="0" max="30000" /></label>
+        <p class="hint">优先保留当前问题；超限会裁剪旧内容并提示。估算不代表实际费用。</p>
+      </fieldset>
+      <fieldset>
         <legend>配置</legend>
         <div class="test-row">
           <button type="button" class="btn small" id="btnExportSettings">导出配置</button>
@@ -429,6 +446,8 @@
   <script src="../lib/follow.js"></script>
   <script src="../lib/adaptive-theme.js"></script>
   <script src="../lib/asr-modes.js"></script>
+  <script src="../lib/scenes.js"></script>
+  <script src="../lib/auto-trigger.js"></script>
   <script src="../lib/stable-text.js"></script>
   <script src="../lib/asr-stream-url.js"></script>
   <script src="answer-policy.js"></script>

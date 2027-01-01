@@ -38,6 +38,13 @@ function createDefaults(platform = process.platform) {
     asrKey: '',
     asrModel: 'FunAudioLLM/SenseVoiceSmall',
     asrLanguage: '',
+    asrScene: 'default', // default | auto | meeting | interview | noisy | presentation
+    asrAdapter: 'qwen', // qwen | funasr (external models)
+    asrEngineUrl: 'ws://127.0.0.1:10095',
+    autoTrigger: 'balanced',
+    contextBudgetTokens: 48000, // conservative estimate, including reply reserve
+    contextMaxChars: 30000,
+    transcriptMaxChars: 6000,
     asrMode: 'balanced', // low | balanced | accurate
     serviceManualFields: '', // comma-separated fields explicitly edited by the user
     asrStreamUrl: '', // 本地流式 WebSocket 地址（可选）

@@ -33,10 +33,10 @@ function setupPage() {
   const settings = {
     deepseekKey: 'test-key', asrProvider: 'deepseek', asrKey: '', captureSystem: true, captureMic: true, micDeviceId: 'default',
     vadSensitivity: 0.5, pauseMs: 700, autoAnswer: true, context: '', opacity: 0.94, fontSize: 15, theme: 'dark', contentProtection: true, saveSessions: true, rtUrl: 'wss://x', rtKey: 'k', asrBaseUrl: '', asrKey: '',
-    asrMode: 'balanced', asrStreamUrl: '', asrFallback: '',
+    asrMode: 'balanced', asrStreamUrl: '', asrFallback: '', asrScene: 'default', autoTrigger: 'balanced', asrAdapter: 'qwen', asrEngineUrl: 'ws://127.0.0.1:10095', contextBudgetTokens: 48000, contextMaxChars: 30000, transcriptMaxChars: 6000,
     prompterText: '', prompterSpeed: 30, prompterFontSize: 28, onboarded: true, platform: 'darwin', shortcuts, defaultShortcuts: shortcuts,
   };
-  const T = { trackStops: 0, capStops: 0, asks: [], cancels: [], transcribes: [], transcribeStreams: [], caps: {}, sendAi: null, sendAsr: null, saves: [], streams: [], streamOpts: [], pushed: [], stopped: [], localStreams: [], localStreamOpts: [], localPushed: [], localStopped: [] };
+  const T = { trackStops: 0, capStops: 0, asks: [], cancels: [], transcribes: [], transcribeStreams: [], caps: {}, sendAi: null, sendAsr: null, saves: [], streams: [], streamOpts: [], pushed: [], stopped: [], localStreams: [], localStreamOpts: [], localPushed: [], localStopped: [], localConfigs: [] };
   window.T = T;
   const $ = (id) => document.getElementById(id);
 
@@ -101,6 +101,7 @@ function setupPage() {
     asrStreamPush: (id, samples, voiced) => T.pushed.push({ id, tag: samples[0], voiced }),
     asrStreamStop: async (id) => void T.stopped.push(id),
     localStreamStart: async (who, opts) => (T.localStreamOpts.push(opts), { ok: true, id: T.localStreams.push(who) }),
+    localStreamConfig: (id, opts) => T.localConfigs.push({ id, opts }),
     localStreamPush: (id, samples, voiced) => T.localPushed.push({ id, tag: samples[0], voiced }),
     localStreamStop: async (id) => void T.localStopped.push(id),
     getAsrMetrics: async () => ({ requests: 0, ok: 0, errors: 0, cancelled: 0, partialEvents: 0, finalEvents: 0, fallbacks: 0, wsConnects: 0, wsErrors: 0, p95Ms: 0 }),
@@ -224,6 +225,59 @@ function setupPage() {
 // ---------------------------------------------------------------------------
 
 const CASES = {
+  '场景智能：设置入口、监听参数、导入和实时手动优先': async () => {
+    const set = async (name, value) => {
+      const el = document.getElementById('settingsForm').elements[name];
+      el.value = value; el.dispatchEvent(new Event('change', { bubbles: true })); await T.wait(600);
+    };
+    await set('asrProvider', 'openai'); await set('asrBaseUrl', 'http://127.0.0.1:8000/v1');
+    await set('asrStreamUrl', 'ws://127.0.0.1:8041/v1/asr/stream');
+    await set('asrAdapter', 'funasr'); await set('asrScene', 'interview');
+    await set('contextBudgetTokens', '6000'); await set('contextMaxChars', '50000'); await T.listen();
+    const opts = T.localStreamOpts[0];
+    T.check('手动面试预设进入采集和流式参数', T.caps.them.opts.sensitivity === 0.6 && T.caps.them.opts.maxSilenceMs === 600 && opts.mode === 'low' && opts.pauseMs === 600, opts);
+    await set('asrScene', 'noisy');
+    const configured = T.localConfigs.at(-1)?.opts;
+    T.check('监听中切换场景更新 VAD、停顿与 partial 策略', T.caps.them.calls.some(c => c[0] === 'sensitivity' && c[1] === 0.25) && configured.pauseMs === 1100 && configured.partialMs === 1200, configured);
+    T.check('背景上限提示跟随新配置', document.getElementById('contextCount').textContent.includes('50,000'), document.getElementById('contextCount').textContent);
+    T.check('新设置通过设置入口保存', T.settings().asrAdapter === 'funasr' && T.settings().contextBudgetTokens === 6000);
+    T.importedPatch = { asrScene: 'meeting', autoTrigger: 'conservative', contextBudgetTokens: 9000 };
+    document.getElementById('btnImportSettings').click(); await T.wait(100);
+    T.check('导入恢复场景、策略和预算', document.getElementById('settingsForm').elements.asrScene.value === 'meeting' && T.settings().contextBudgetTokens === 9000, T.settings());
+    document.getElementById('btnListen').click(); await T.wait(30);
+  },
+  '场景智能：自动回答过滤与当前问题和裁剪提示': async () => {
+    await T.listen();
+    for (const text of ['大家有什么问题？', '难道这不是显而易见的吗？', 'Alice, can you explain?', '我先介绍一下为什么这样设计？']) await T.say('them', text);
+    await T.say('me', '你有什么问题？'); await T.wait(1300);
+    T.check('闲聊、主持、反问、他人受问与自己提问不自动回答', T.asks.length === 0, T.asks);
+    await T.say('them', 'Can you explain 这个 API？'); await T.until(() => T.asks.length === 1, '明确问题自动触发');
+    const ask = T.lastAsk();
+    T.check('自动当前问题明确进入请求', ask.extra === 'Can you explain 这个 API？', ask);
+    T.sendAi({ id: ask.id, type: 'budget', metrics: { truncated: true } });
+    T.check('上下文裁剪提示可见', T.status().includes('当前问题完整保留'), T.status());
+    T.delta(ask, '**回答**'); T.done(ask);
+    await T.say('them', 'Can you explain 这个 API？'); await T.wait(1300);
+    T.check('相同问题的重复 final 不重复回答', T.asks.length === 1, T.asks);
+    T.type('手动新问题'); await T.until(() => T.asks.length === 2, '手动提问');
+    T.check('历史回答与手动当前问题进入请求', T.lastAsk().extra === '手动新问题' && T.lastAsk().history.some(h => h.text === '**回答**'), T.lastAsk());
+  },
+  '场景智能：自动推断有界切换且失败 partial 不自动回答': async () => {
+    const form = document.getElementById('settingsForm');
+    form.elements.asrScene.value = 'auto'; form.elements.asrScene.dispatchEvent(new Event('change', { bubbles: true })); await T.wait(600);
+    await T.listen();
+    for (let i = 0; i < 3; i++) await T.say('me', '今天我来分享我的演讲');
+    T.check('三个一致线索才切换演讲场景', document.getElementById('sceneHint').textContent.includes('单人演讲') && T.caps.me.calls.some(c => c[0] === 'pause' && c[1] === 1200), T.caps.me.calls);
+    document.getElementById('btnListen').click(); await T.wait(30);
+    for (const [name, value] of [['asrProvider', 'openai'], ['asrBaseUrl', 'http://127.0.0.1:8000/v1'], ['asrStreamUrl', 'ws://127.0.0.1:8041/v1/asr/stream']]) {
+      form.elements[name].value = value; form.elements[name].dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    await T.wait(600); await T.listen();
+    const id = T.localStreams.indexOf('them') + 1;
+    T.sendAsr({ id, who: 'them', type: 'text', text: '你能解释设计吗？', final: false, beginMs: 0, endMs: 500 });
+    T.sendAsr({ id, who: 'them', type: 'error', message: '引擎断开' }); T.sendAsr({ id, who: 'them', type: 'closed' }); await T.wait(1300);
+    T.check('断连的临时识别保留供手动参考，不能自动回答', T.asks.length === 0 && document.getElementById('transcriptBody').textContent.includes('你能解释设计吗？'), T.asks);
+  },
   '总结复制与失败/切换状态': async () => {
     const records = {
       甲: { id: '甲', title: '甲', startedAt: 1, lines: [{ who: 'them', text: '需求', ts: 1 }], answers: [], summary: { text: '## 风险\n- 待核对', lineCount: 1 } },
@@ -336,7 +390,13 @@ const CASES = {
     const [typed, auto] = T.asks;
     T.check('提问前一刻对方的问题没丢', T.asks.length === 2 && auto.keepId === typed.id, { asks: T.asks.length });
     T.delta(typed, '**开场白**');
-    T.check('显示的仍是输入框那条', (await T.body()).includes('开场白'), await T.body());
+    // 隐藏窗口的动画帧可能晚于固定等待；断言和详情使用同一份可见正文。
+    let body;
+    await T.until(() => {
+      body = document.getElementById('answerBody').textContent;
+      return body.includes('开场白');
+    }, '输入框回答正文渲染');
+    T.check('显示的仍是输入框那条', body.includes('开场白'), body);
     await T.say('them', '那你们多久能上线？');
     await T.wait(1300);
     T.check('生成期间的新提问也没丢，且不打断输入框那条', T.asks.length === 3 && T.lastAsk().keepId === typed.id && !T.cancels.includes(typed.id), {

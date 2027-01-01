@@ -100,3 +100,26 @@ test('本地流式桥：结束时 flush 最后一句，取消后不再发事件'
   await b2.finish();
   assert.equal(events2.length, 0);
 });
+test('Qwen adapter: final cancels stale partial, stays single-concurrency and suppresses late text', async () => {
+  let active = 0, peak = 0, first = true; const events = [];
+  const bridge = createLocalAsrBridge({ endpoint: 'http://qwen', onEvent: e => events.push(e), fetchImpl: async (_url, { signal }) => {
+    active++; peak = Math.max(peak, active);
+    if (first) {
+      first = false;
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      active--; return sseResponse('旧 partial');
+    }
+    active--; return sseResponse('最终');
+  } });
+  bridge.pushPcm16(speechPcm16(500)); await new Promise(r => setTimeout(r, 10));
+  await bridge.finish(); assert.equal(peak, 1); assert.ok(!events.some(e => e.text === '旧 partial'));
+  assert.deepEqual(events.filter(e => e.type === 'final').map(e => e.text), ['最终']);
+});
+test('Qwen adapter: stalled request times out and queued audio is bounded', async () => {
+  const events = [];
+  const bridge = createLocalAsrBridge({ endpoint: 'http://qwen', requestTimeoutMs: 20, fetchImpl: () => new Promise(() => {}), onEvent: e => events.push(e) });
+  bridge.pushPcm16(speechPcm16(500)); await bridge.finish(); assert.ok(events.some(e => e.type === 'error' && /超时/.test(e.message)));
+  const queued = [];
+  const bounded = createLocalAsrBridge({ endpoint: 'http://qwen', maxQueuedMs: 100, fetchImpl: () => new Promise(() => {}), onEvent: e => queued.push(e) });
+  bounded.pushPcm16(speechPcm16(500)); await bounded.finish(); assert.ok(queued.some(e => /背压/.test(e.message)));
+});

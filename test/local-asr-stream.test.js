@@ -98,3 +98,18 @@ test('本地流式客户端：地址非法、服务端错误、断线都会通�
   assert.ok(errors.includes('服务端失败'));
   assert.equal(stream.finish(), undefined);
 });
+test('local stream: ready/status capabilities, live strategy, backpressure and closed-event confirmation', () => {
+  const errors = [], texts = [], statuses = []; let ready;
+  const stream = openLocalAsrStream({ url: 'ws://127.0.0.1:8041/x', WebSocketImpl: FakeSocket,
+    onStart: ev => ready = ev, onStatus: ev => statuses.push(ev), onText: ev => texts.push(ev), onError: e => errors.push(e) });
+  const ws = FakeSocket.last; ws.open(); ws.message({ type: 'ready', adapter: 'funasr', capabilities: { streaming: true } });
+  ws.message({ type: 'status', degraded: true, adapter: 'qwen' });
+  assert.equal(ready.capabilities.streaming, true); assert.equal(statuses[0].adapter, 'qwen');
+  stream.configure({ pauseMs: 900, sensitivity: 0.45, partialMs: 800, maxTailMs: 12000 });
+  assert.deepEqual(JSON.parse(ws.sent.at(-1)), { type: 'config', pauseMs: 900, sensitivity: 0.45, partialMs: 800, maxTailMs: 12000 });
+  ws.bufferedAmount = 960000; stream.push(new Float32Array(10)); assert.match(errors[0], /背压/);
+  ws.message({ type: 'partial', text: 'late' }); assert.deepEqual(texts, []);
+  const finishing = openLocalAsrStream({ url: 'ws://127.0.0.1:8041/x', WebSocketImpl: FakeSocket, onError: e => errors.push(e) });
+  const last = FakeSocket.last; last.open(); last.message({ type: 'ready' }); finishing.finish(); last.dispatchEvent(new Event('close'));
+  assert.match(errors.at(-1), /最终结果未确认/);
+});

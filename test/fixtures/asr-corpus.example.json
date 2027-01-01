@@ -1,0 +1,10 @@
+{
+  "description": "Template only. Supply authorized local 16k mono PCM16 WAV, edit source/license/reference, then run scripts/asr-corpus.js. No recordings included.",
+  "files": [
+    { "id": "zh-interview", "path": "audio/zh-interview.wav", "reference": "请介绍一下你最有挑战的项目。", "language": "zh", "tags": ["zh", "interview", "single", "clean"], "source": "REPLACE with recording source", "license": "REPLACE with authorization" },
+    { "id": "en-accent", "path": "audio/en-accent.wav", "reference": "Could you explain how you handled the rollout?", "language": "en", "tags": ["en", "accent", "single"], "source": "REPLACE with recording source", "license": "REPLACE with authorization" },
+    { "id": "mixed-meeting", "path": "audio/mixed-meeting.wav", "reference": "各位请轮流发言。Can you explain the API design?", "tags": ["mixed", "meeting", "multiple", "pauses"], "source": "REPLACE with recording source", "license": "REPLACE with authorization" },
+    { "id": "zh-noisy", "path": "audio/zh-noisy.wav", "reference": "你觉得这个方案什么时候可以上线？", "language": "zh", "tags": ["zh", "noisy", "accent", "pauses"], "source": "REPLACE with recording source", "license": "REPLACE with authorization" },
+    { "id": "presentation", "path": "audio/presentation.wav", "reference": "今天我来分享一下我们的产品设计。", "language": "zh", "tags": ["zh", "presentation", "single"], "source": "REPLACE with recording source", "license": "REPLACE with authorization" }
+  ]
+}

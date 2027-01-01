@@ -3,6 +3,10 @@
 
 const RANGES = {
   pauseMs: [400, 1500],
+  vadSensitivity: [0, 1],
+  contextBudgetTokens: [4096, 128000],
+  contextMaxChars: [0, 100000],
+  transcriptMaxChars: [0, 30000],
   answerLineHeight: [1.2, 2],
   answerMaxWidth: [280, 960],
 };
@@ -35,6 +39,13 @@ function normalizeSettings(raw, defaults) {
   const out = { ...defaults, ...src, shortcuts: { ...defaults.shortcuts, ...(typeof src.shortcuts === 'object' ? src.shortcuts : {}) } };
   for (const k of Object.keys(RANGES).filter(k => k in defaults)) out[k] = clampSetting(k, Number.isFinite(out[k]) ? out[k] : defaults[k]);
   if ('theme' in defaults) out.theme = normalizeTheme(out.theme);
+  if ('asrScene' in defaults) out.asrScene = require('./scenes').normalizeScene(out.asrScene);
+  if ('autoTrigger' in defaults) out.autoTrigger = require('./auto-trigger').normalizeTrigger(out.autoTrigger);
+  if ('asrAdapter' in defaults) out.asrAdapter = out.asrAdapter === 'funasr' ? 'funasr' : 'qwen';
+  if ('asrEngineUrl' in defaults) {
+    try { const u = new URL(out.asrEngineUrl); if (!['ws:', 'wss:'].includes(u.protocol) || u.username || u.password) throw new Error(); out.asrEngineUrl = u.href; }
+    catch (_) { out.asrEngineUrl = defaults.asrEngineUrl; }
+  }
   if ('asrMode' in defaults) out.asrMode = normalizeAsrMode(out.asrMode);
   if ('asrFallback' in defaults) out.asrFallback = normalizeAsrFallback(out.asrFallback);
   if ('serviceManualFields' in defaults) out.serviceManualFields = String(src.serviceManualFields || '').split(',').filter(k => ['asrBaseUrl', 'asrStreamUrl', 'asrModel', 'asrProvider', 'deepseekBaseUrl', 'chatModel'].includes(k)).join(',');

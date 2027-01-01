@@ -1,7 +1,7 @@
 'use strict';
 // 本地流式转写桥：接收持续 PCM，内部用 Segmenter 断句，再调用本地 Qwen3-ASR（OpenAI 兼容）接口。
 // 对外提供协议：ready / partial / final / error / closed。
-// 它把“连续音频流”和“本地批量 HTTP 模型”隔开；未来换成真正支持流式输入的模型时，只需要替换这一层。
+// Qwen REST adapter 的兜底实现；真流式引擎由 asr-adapter.js 接入。
 
 const { Segmenter } = require('./segmenter');
 const { encodeWav } = require('./wav');
@@ -45,6 +45,8 @@ function createLocalAsrBridge({
   maxTailMs = 12000,
   minPartialMs = 350,
   maxAudioMs = 12000,
+  requestTimeoutMs = 15000,
+  maxQueuedMs = 30000,
   fetchImpl = globalThis.fetch,
   now = Date.now,
   onEvent = () => {},
@@ -67,13 +69,16 @@ function createLocalAsrBridge({
   let finalPending = 0;
   let partialText = '';
   let finalChain = Promise.resolve();
+  let partialTask = Promise.resolve();
+  let queuedSamples = 0;
+  let finishing = false;
   const controllers = new Set();
 
   const emit = (event) => {
     if (!closed) onEvent(event);
   };
 
-  async function requestText(samples, { signal, onDelta } = {}) {
+  async function readText(samples, { signal, onDelta } = {}) {
     const wav = Buffer.from(encodeWav(samples, SAMPLE_RATE));
     const fields = { model, response_format: 'json', stream: 'true' };
     if (language) fields.language = language;
@@ -130,6 +135,19 @@ function createLocalAsrBridge({
     return collector.text;
   }
 
+  async function requestText(samples, options = {}) {
+    const timeout = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, timeout.signal]) : timeout.signal;
+    const timer = setTimeout(() => timeout.abort(new Error('转写请求超时')), requestTimeoutMs);
+    let abort;
+    try {
+      return await Promise.race([
+        Promise.resolve().then(() => { signal.throwIfAborted(); return readText(samples, { ...options, signal }); }),
+        new Promise((_, reject) => { abort = () => reject(signal.reason || new Error('已取消')); if (signal.aborted) abort(); else signal.addEventListener('abort', abort, { once: true }); }),
+      ]);
+    } finally { clearTimeout(timer); signal.removeEventListener('abort', abort); }
+  }
+
   function startPartial(samples) {
     if (partialBusy || finalPending > 0 || closed) return;
     const endMs = Math.round(totalSamples / 16);
@@ -138,7 +156,7 @@ function createLocalAsrBridge({
     partialBusy = true;
     partialAbort = controller;
     controllers.add(controller);
-    requestText(samples, {
+    partialTask = requestText(samples, {
       signal: controller.signal,
       onDelta: (_delta, full) => {
         if (controller.signal.aborted || closed) return;
@@ -169,6 +187,20 @@ function createLocalAsrBridge({
       });
   }
 
+  function enqueueFinal(samples, beginMs, endMs) {
+    if (closed) return;
+    if (queuedSamples + samples.length > SAMPLE_RATE * maxQueuedMs / 1000) {
+      emit({ type: 'error', message: '本地转写背压超过 30 秒，停止本路以避免积压', recoverable: false });
+      cancel(); return;
+    }
+    queuedSamples += samples.length;
+    if (partialAbort) partialAbort.abort();
+    partialBusy = false; partialAbort = null; finalPending++;
+    // Wait for the cancelled partial to settle before starting the final request.
+    finalChain = finalChain.then(() => partialTask).then(() => transcribeFinal(samples, beginMs, endMs))
+      .catch(() => {}).finally(() => { queuedSamples -= samples.length; finalPending = Math.max(0, finalPending - 1); });
+  }
+
   async function transcribeFinal(samples, beginMs, endMs) {
     if (closed) return;
     const controller = new AbortController();
@@ -197,7 +229,7 @@ function createLocalAsrBridge({
   }
 
   function pushPcm16(input) {
-    if (closed) return;
+    if (closed || finishing) return;
     const buf = Buffer.isBuffer(input) ? input : Buffer.from(input);
     const samples = pcm16ToFloat32(buf);
     if (!samples.length) return;
@@ -206,16 +238,7 @@ function createLocalAsrBridge({
     for (const seg of segments) {
       const endMs = Math.max(0, Math.round(totalSamples / 16) - (seg.lagMs || 0));
       const beginMs = Math.max(0, endMs - seg.durationMs);
-      if (partialAbort) partialAbort.abort();
-      partialBusy = false;
-      partialAbort = null;
-      finalPending++;
-      finalChain = finalChain
-        .then(() => transcribeFinal(seg.samples, beginMs, endMs))
-        .catch(() => {})
-        .finally(() => {
-          finalPending = Math.max(0, finalPending - 1);
-        });
+      enqueueFinal(seg.samples, beginMs, endMs);
     }
     if (segmenter.isSpeaking() && !partialBusy && finalPending === 0) {
       const t = now();
@@ -231,20 +254,13 @@ function createLocalAsrBridge({
 
   function finish() {
     if (closed) return Promise.resolve();
+    if (finishing) return finalChain;
+    finishing = true;
     const tail = segmenter.flush();
     if (tail) {
       const endMs = Math.round(totalSamples / 16);
       const beginMs = Math.max(0, endMs - tail.durationMs);
-      if (partialAbort) partialAbort.abort();
-      partialBusy = false;
-      partialAbort = null;
-      finalPending++;
-      finalChain = finalChain
-        .then(() => transcribeFinal(tail.samples, beginMs, endMs))
-        .catch(() => {})
-        .finally(() => {
-          finalPending = Math.max(0, finalPending - 1);
-        });
+      enqueueFinal(tail.samples, beginMs, endMs);
     }
     return finalChain.then(() => {
       closed = true;
@@ -267,9 +283,11 @@ function createLocalAsrBridge({
     pushPcm16,
     finish,
     cancel,
-    setOptions({ pauseMs, sensitivity } = {}) {
+    setOptions({ pauseMs, sensitivity, partialIntervalMs: interval, maxTailMs: tail } = {}) {
       if (pauseMs != null) segmenter.setMaxSilence(Number(pauseMs));
       if (sensitivity != null) segmenter.setSensitivity(Number(sensitivity));
+      if (Number.isFinite(interval)) partialIntervalMs = Math.max(200, Math.min(2000, interval));
+      if (Number.isFinite(tail)) maxTailMs = Math.max(1000, Math.min(20000, tail));
     },
     get speaking() {
       return segmenter.isSpeaking();

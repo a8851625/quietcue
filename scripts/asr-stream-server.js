@@ -5,12 +5,11 @@
 // 协议：客户端连上后发 {type:"start", format:"pcm", sampleRate:16000, ...}，
 // 收到 {type:"ready"} 后持续发送 16k 单声道 PCM16 二进制帧，结束时发 {type:"finish"}。
 // 服务端返回 {type:"partial"|"final", text, beginMs, endMs}，最后发 {type:"closed"}。
-// 当前桥接后端是本地 Qwen3-ASR 的 OpenAI 兼容 HTTP 接口（滑动窗口 + 断句），
-// 对 QuietCue 提供真正的持续音频流接口；以后可以替换成 FunASR/sherpa 等流式模型。
+// FunASR adapter 直接送增量 PCM 给外部 2pass 引擎；Qwen REST 快照保留作兜底。
 
 const http = require('http');
 const { WebSocketServer } = require('ws');
-const { createLocalAsrBridge } = require('../src/lib/local-asr-bridge');
+const { createAsrAdapter, probeAdapter } = require('../src/lib/asr-adapter');
 const { getMode } = require('../src/lib/asr-modes');
 
 function parseArg(name, fallback) {
@@ -27,24 +26,31 @@ function startServer({
   apiKey = '',
   token = '',
   model = 'qwen3-asr',
+  adapter = 'qwen',
+  engineUrl = 'ws://127.0.0.1:10095',
   log = () => {},
 } = {}) {
-  const server = http.createServer((req, res) => {
-    res.writeHead(req.url === '/health' ? 200 : 404, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify(req.url === '/health' ? { service: 'quietcue-asr-stream', bridge: 'ready', backend: 'not-tested' } : { error: 'not found' }));
+  const server = http.createServer(async (req, res) => {
+    if (req.url !== '/health') { res.writeHead(404); return res.end(); }
+    // Finish the engine probe before the service manager's 2500ms HTTP deadline,
+    // so an unavailable engine cannot hide the bridge's own healthy response.
+    const engine = await probeAdapter({ adapter, engineUrl, timeoutMs: 1500 });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ service: 'quietcue-asr-stream', bridge: 'ready', backend: 'not-tested', engine }));
   });
   const wss = new WebSocketServer({ server, maxPayload: 2 * 1024 * 1024 });
 
   wss.on('connection', (ws) => {
     let bridge = null;
     let started = false;
+    let finishing = false;
     const send = (ev) => {
       if (ws.readyState === 1) ws.send(JSON.stringify(ev));
     };
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
-        if (bridge) bridge.pushPcm16(Buffer.isBuffer(data) ? data : Buffer.from(data));
+        if (bridge && !finishing) bridge.pushPcm16(Buffer.isBuffer(data) ? data : Buffer.from(data));
         return;
       }
       let msg;
@@ -63,9 +69,13 @@ function startServer({
           ws.close();
           return;
         }
+        if ((msg.format && msg.format !== 'pcm') || (msg.sampleRate && msg.sampleRate !== 16000) || (msg.channels && msg.channels !== 1)) {
+          send({ type: 'error', message: '仅支持 16k 单声道 PCM16' }); ws.close(); return;
+        }
         const mode = getMode(msg.mode);
         try {
-          bridge = createLocalAsrBridge({
+          bridge = createAsrAdapter({
+            adapter, engineUrl,
             endpoint: qwenUrl,
             apiKey,
             model: String(msg.model || model || 'qwen3-asr'),
@@ -76,15 +86,16 @@ function startServer({
             maxTailMs: Number(msg.maxTailMs) || mode.streamMaxTailMs,
             onEvent: (ev) => { send(ev); if (ev.type === 'error') log('后端转写请求失败：检查模型、认证与后端日志'); },
           });
-          send({ type: 'ready' });
+          bridge.ready.then(capabilities => send({ type: 'ready', adapter: capabilities.streaming ? adapter : 'qwen', capabilities }), () => ws.close());
         } catch (err) {
           send({ type: 'error', message: String((err && err.message) || err) });
           ws.close();
         }
       } else if (msg.type === 'finish') {
         if (!bridge) return ws.close();
+        if (finishing) return;
+        finishing = true;
         const b = bridge;
-        bridge = null;
         b.finish()
           .then(() => {
             send({ type: 'closed' });
@@ -96,7 +107,7 @@ function startServer({
             ws.close();
           });
       } else if (msg.type === 'config') {
-        if (bridge) bridge.setOptions({ pauseMs: msg.pauseMs, sensitivity: msg.sensitivity });
+        if (bridge) bridge.setOptions({ pauseMs: msg.pauseMs, sensitivity: msg.sensitivity, partialIntervalMs: msg.partialMs, maxTailMs: msg.maxTailMs });
       } else if (msg.type === 'cancel') {
         if (bridge) bridge.cancel();
         bridge = null;
@@ -155,7 +166,9 @@ if (require.main === module) {
   const token = parseArg('--token', process.env.ASR_STREAM_TOKEN || '');
   const model = parseArg('--model', process.env.QWEN_ASR_MODEL || 'qwen3-asr');
   if (!apiKey) console.warn('[quietcue-asr-stream] 警告：没有提供 --api-key 或 QWEN_API_KEY，上游可能返回 401');
-  startServer({ host, port, qwenUrl, apiKey, token, model, log: console.log }).catch((err) => {
+  const adapter = parseArg('--adapter', process.env.ASR_ADAPTER || 'qwen');
+  const engineUrl = parseArg('--engine-url', process.env.FUNASR_URL || 'ws://127.0.0.1:10095');
+  startServer({ host, port, qwenUrl, apiKey, token, model, adapter, engineUrl, log: console.log }).catch((err) => {
     console.error(err);
     process.exit(1);
   });
