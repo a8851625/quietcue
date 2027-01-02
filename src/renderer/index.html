@@ -92,7 +92,8 @@
       <div class="onboard-body" id="obBody">
         <div class="ob-step" data-step="1">
           <h2>选择云端或本地模式</h2>
-          <label class="field"><span>使用模式</span><select id="obMode"><option value="cloud">云端服务</option><option value="local">本机 ASR / LLM</option><option value="tinyasr">本机轻量 ASR（离线）</option></select></label>
+          <label class="field"><span>使用模式</span><select id="obMode"><option value="cloud">云端服务</option><option value="local">本机 ASR / LLM</option><option value="tinyasr">tinyasr 离线可选（非默认）</option></select></label>
+          <p class="hint">tinyasr 可用于离线/低资源模式；真实质量与资源占用待测，当前保留原默认引擎。</p>
           <div class="test-row"><button type="button" class="btn small" id="btnObDetect">自动探测本机服务</button><span class="test-result" id="obDetectResult"></span></div>
           <p id="obTinyHint" hidden>轻量 ASR 首次下载/导入模型后可断网转写，无需 ASR Key。模型在设置中管理；回答仍需单独配置 LLM。</p><div id="obCloudFields"><p>转写和回答默认都用它。到 <span class="selectable">platform.deepseek.com</span> 注册并创建一个 Key，粘贴到这里。</p>
           <label class="field">
@@ -229,11 +230,12 @@
           <select name="asrProvider">
             <option value="deepseek">DeepSeek 语音识别（用上面同一个 Key）</option>
             <option value="openai">OpenAI 兼容接口（硅基流动 / OpenAI / Groq 等）</option>
-            <option value="tinyasr">本机轻量 tinyasr（首次下载后离线）</option>
+            <option value="tinyasr">tinyasr 离线可选（首次下载后离线，非默认）</option>
             <option value="realtime">阿里云百炼实时转写（边说边出字，另需 Key）</option>
           </select>
         </label>
         <div id="tinyasrFields" hidden>
+          <p class="hint">离线/低资源可选引擎，非默认。中文、英文、混说、噪声与术语质量及设备性能仍待真实基准验证。</p>
           <label class="field"><span>轻量识别语言</span><select name="tinyasrLanguage"><option value="zh-Hans">简体中文</option><option value="zh-Hant">繁体中文</option><option value="en">英文（另需模型）</option><option value="auto">tinylid 自动选择已安装语言</option></select></label>
           <label class="field"><span>轻量引擎失败时</span><select name="tinyasrFallback"><option value="">停止并提示恢复模型</option><option value="qwen">Qwen / OpenAI 兼容快照</option><option value="funasr">FunASR 外部流式服务</option></select></label>
           <label class="check"><input type="checkbox" name="tinyasrParagraph" />启用 tinypar 段落修正（需可选模型）</label>
@@ -261,7 +263,7 @@
             <label class="field"><span>语言（可空）</span><input name="asrLanguage" spellcheck="false" placeholder="zh" /></label>
           </div>
           <label class="field"><span>本地流式地址（可选）</span><input name="asrStreamUrl" spellcheck="false" placeholder="ws://127.0.0.1:8041/v1/asr/stream" /></label>
-          <label class="field"><span>内嵌桥接引擎</span><select name="asrAdapter"><option value="qwen">Qwen REST 快照</option><option value="funasr">FunASR 真流式（外部服务）</option><option value="tinyasr">tinyasr WASM（内置）</option></select></label>
+          <label class="field"><span>内嵌桥接引擎</span><select name="asrAdapter"><option value="qwen">Qwen REST 快照</option><option value="funasr">FunASR 真流式（外部服务）</option><option value="tinyasr">tinyasr WASM（离线可选，非默认）</option></select></label>
           <label class="field"><span>FunASR 引擎地址</span><input name="asrEngineUrl" spellcheck="false" placeholder="ws://127.0.0.1:10095" /></label>
           <p class="hint">模型由外部服务管理；引擎修改后重新监听生效。</p>
           <p class="hint">填了本地流式服务地址后优先走持续音频流；连接失败自动退回上面的兼容接口。</p>

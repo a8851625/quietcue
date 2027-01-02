@@ -35,6 +35,9 @@ jobs:
       - name: TinyASR distributable resource smoke (offline)
         run: node scripts/check-tinyasr-resources.js
 
+      - name: Real benchmark evidence policy and entry regressions (fixtures only; no private corpus/models)
+        run: node --test test/asr-evidence.test.js
+
       - name: Delivery configuration (no signing credentials)
         run: npm run check:delivery
 
