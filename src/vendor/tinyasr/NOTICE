@@ -1,0 +1,25 @@
+QuietCue third-party attribution
+
+TinyASR, by dkaraush and contributors, including the upstream model files,
+is licensed under Apache License 2.0. Copyright remains with the respective
+upstream authors. See LICENSE in this directory.
+Source: https://github.com/dkaraush/tinyasr
+WASM and models.json revision: 82df8aaa266baacd80f54f80459028dd24e55b31
+WASM: web/tinyasr.wasm, single-thread SIMD128 (no native compilation required).
+The JavaScript binding in src/lib/tinyasr-runtime.js follows include/tinyasr.h,
+include/tinylid.h and web/index.html at this revision.
+Model source/revision, compressed sizes and SHA256 are in source.json.
+Only the runtime and metadata are bundled; recognition models are downloaded
+on demand into userData or imported from the same official gzip files.
+
+TinyASR models were trained primarily on YODAS v3, by ESPnet, licensed under
+Creative Commons Attribution 3.0 (CC BY 3.0). See YODAS-LICENSE in this directory.
+Dataset: https://huggingface.co/datasets/espnet/yodas3
+License: https://creativecommons.org/licenses/by/3.0/
+The dataset card identifies per-source Creative Commons YouTube attribution;
+users downloading the upstream models retain this notice and those references.
+QuietCue does not redistribute the YODAS audio corpus.
+
+Silero VAD: Copyright (c) 2020-present Silero Team, MIT License.
+Source: https://github.com/snakers4/silero-vad
+See SILERO-LICENSE in this directory.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 增加本机轻量 tinyasr WASM Worker、固定版本模型下载/离线导入/删除、状态与显式 Qwen/FunASR 降级。保留原默认引擎；partial/commit/replace/EOU、词级时间戳、语言检测重放与背景偏置贯通监听/跟随。
+- 增加协议 fixture E2E、真实 WASM 资源检查与 tinyasr 基准入口。真实语音质量、设备性能、签名/公证/权限/发布为 MANUAL_PENDING；不代表替代 Qwen3 或生产可用。
+
+## Unreleased
+
 - 可插拔 ASR adapter：外部 FunASR 2pass 增量 PCM，保留 Qwen REST 快照兜底；能力/握手诊断与降级提示、有界背压和收尾。
 - 新增会议、面试、嘈杂环境、单人演讲场景及稳定自动选择；保守问句触发过滤主持、反问、其他受问对象与重复/未确认文字。
 - 完整请求上下文预算保留当前问题、预留回答，动态裁剪背景/转写/历史并显示裁剪提示；新增设置可导入导出。

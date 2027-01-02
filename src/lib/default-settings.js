@@ -30,7 +30,7 @@ function createDefaults(platform = process.platform) {
     deepseekBaseUrl: 'https://api.deepseek.com',
     chatModel: 'deepseek-flash',
     thinking: false,
-    asrProvider: 'deepseek', // deepseek | openai | realtime（阿里云百炼，边说边出字）
+    asrProvider: 'deepseek', // deepseek | openai | tinyasr | realtime（阿里云百炼，边说边出字）
     rtUrl: '',
     rtKey: '',
     rtModel: 'paraformer-realtime-v2',
@@ -39,7 +39,10 @@ function createDefaults(platform = process.platform) {
     asrModel: 'FunAudioLLM/SenseVoiceSmall',
     asrLanguage: '',
     asrScene: 'default', // default | auto | meeting | interview | noisy | presentation
-    asrAdapter: 'qwen', // qwen | funasr (external models)
+    asrAdapter: 'qwen', // qwen | funasr | tinyasr
+    tinyasrLanguage: 'zh-Hans', // zh-Hans | zh-Hant | en | auto (installed languages)
+    tinyasrParagraph: false,
+    tinyasrFallback: '', // explicit qwen | funasr fallback; cloud fallback stays asrFallback
     asrEngineUrl: 'ws://127.0.0.1:10095',
     autoTrigger: 'balanced',
     contextBudgetTokens: 48000, // conservative estimate, including reply reserve

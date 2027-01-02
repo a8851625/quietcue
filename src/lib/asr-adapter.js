@@ -1,5 +1,5 @@
 'use strict';
-// Session contract: ready, pushPcm16, finish, cancel, setOptions. Models stay outside the app.
+// Session contract: ready, pushPcm16, finish, cancel, setOptions. Recognition models stay in the userData cache or external services.
 const { randomUUID } = require('node:crypto');
 const WebSocket = require('ws');
 const { createLocalAsrBridge } = require('./local-asr-bridge');
@@ -7,6 +7,7 @@ const { cleanTranscript } = require('./text');
 
 const MAX_BYTES = 16000 * 2 * 30;
 const CAPABILITIES = {
+  tinyasr: { streaming: true, input: 'pcm16', recognition: 'not-tested', protocol: 'tinyasr WASM Worker' },
   qwen: { streaming: false, input: 'pcm16', recognition: 'not-tested', protocol: 'REST snapshots' },
   funasr: { streaming: true, input: 'pcm16', recognition: 'not-tested', protocol: 'FunASR 2pass WebSocket' },
 };
@@ -16,6 +17,7 @@ function engineUrl(raw) {
   return u.href;
 }
 async function probeAdapter({ adapter = 'qwen', engineUrl: url, timeoutMs = 2500 } = {}) {
+  if (adapter === 'tinyasr') return { adapter, ...CAPABILITIES.tinyasr, reachable: null, capability: 'model loading required' };
   if (adapter === 'qwen') return { adapter, ...CAPABILITIES.qwen, reachable: null };
   if (adapter !== 'funasr') return { adapter, streaming: false, reachable: false, error: '不支持的 adapter' };
   try {
@@ -145,6 +147,7 @@ function createFunAsrAdapter({ engineUrl: url, onEvent = () => {}, timeoutMs = 8
 }
 
 function createAsrAdapter(opts = {}) {
+  if (opts.adapter === 'tinyasr') return createTinyWithFallback(opts);
   if (!opts.adapter || opts.adapter === 'qwen') {
     return { ...createLocalAsrBridge(opts), ready: Promise.resolve(CAPABILITIES.qwen) };
   }
@@ -192,4 +195,60 @@ function createAsrAdapter(opts = {}) {
     setOptions: value => active.setOptions(value),
   };
 }
+
+function createTinyWithFallback(opts) {
+  let active, closed = false, recognized = false, degraded = false, replay = [], bytes = 0, finishing = false;
+  let resolveReady, rejectReady;
+  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; }); ready.catch(() => {});
+  const emit = ev => { if (!closed) opts.onEvent?.(ev); };
+  function stop(error) {
+    if (closed) return;
+    emit({ type: 'error', adapter: degraded ? opts.tinyFallback : 'tinyasr', message: error.message, recoverable: false });
+    closed = true; active?.cancel(); replay = []; bytes = 0; rejectReady(error);
+  }
+  function degrade(error) {
+    if (closed || degraded) return;
+    const message = error?.message || 'tinyasr 引擎不可用';
+    if (recognized) return stop(new Error(`${message}；已输出文字，停止本路以避免重复，请恢复模型后重新监听`));
+    if (!['qwen', 'funasr'].includes(opts.tinyFallback)) return stop(new Error(`${message}；请下载/离线导入模型，或设置 Qwen/FunASR 兜底`));
+    degraded = true; active?.cancel();
+    emit({ type: 'status', adapter: opts.tinyFallback, degraded: true, message: `${message}；已降级到 ${opts.tinyFallback}` });
+    try {
+      active = createAsrAdapter({ ...opts, adapter: opts.tinyFallback, onEvent: ev => {
+        if (ev.type === 'error' && !ev.recoverable) return stop(new Error(ev.message));
+        emit({ adapter: opts.tinyFallback, ...ev });
+      } });
+      for (const buf of replay) active.pushPcm16(buf);
+      replay = []; bytes = 0; active.ready.then(resolveReady, stop);
+    } catch (err) { stop(err); }
+  }
+  try {
+    active = require('./tinyasr-adapter').createTinyAsrAdapter({ ...opts, onEvent: ev => {
+      if (ev.type === 'error') return degrade(new Error(ev.message));
+      if (ev.text) { recognized = true; replay = []; bytes = 0; }
+      emit(ev);
+    } });
+    active.ready.then(resolveReady, degrade);
+  } catch (err) { queueMicrotask(() => degrade(err)); }
+  return { ready,
+    pushPcm16(input) {
+      if (closed || finishing) return;
+      const buf = Buffer.from(input);
+      if (!recognized && !degraded) {
+        bytes += buf.length; if (bytes > MAX_BYTES) return stop(new Error('等待 tinyasr 结果的音频超过 30 秒'));
+        replay.push(buf);
+      }
+      active?.pushPcm16(buf);
+    },
+    async finish() {
+      if (finishing) return; finishing = true; await ready;
+      const previous = active;
+      try { await previous.finish(); } catch (err) { if (degraded && active !== previous) await active.finish(); else throw err; }
+      closed = true;
+    },
+    cancel() { closed = true; active?.cancel(); replay = []; bytes = 0; rejectReady(new Error('已取消')); },
+    setOptions(options) { if (!closed) active?.setOptions(options); },
+  };
+}
+
 module.exports = { createAsrAdapter, createFunAsrAdapter, probeAdapter, CAPABILITIES };

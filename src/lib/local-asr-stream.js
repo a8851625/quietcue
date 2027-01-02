@@ -23,6 +23,7 @@ function openLocalAsrStream({
   onStart = () => {},
   onText = () => {},
   onStatus = () => {},
+  onEou = () => {},
   onError = () => {},
   onClose = () => {},
 }) {
@@ -117,9 +118,11 @@ function openLocalAsrStream({
     } else if (msg.type === 'status') {
       onStatus(msg);
     } else if (msg.type === 'partial' && state !== 'connecting') {
-      onText({ text: String(msg.text || ''), final: false, beginMs: Number(msg.beginMs) || 0, endMs: Number(msg.endMs) || 0 });
-    } else if ((msg.type === 'final' || msg.type === 'commit') && state !== 'connecting') {
-      onText({ text: String(msg.text || ''), final: true, beginMs: Number(msg.beginMs) || 0, endMs: Number(msg.endMs) || 0 });
+      onText({ words: msg.words, replace: msg.type === 'replace', sessionText: msg.sessionText, text: String(msg.text || ''), final: false, beginMs: Number(msg.beginMs) || 0, endMs: Number(msg.endMs) || 0 });
+    } else if ((msg.type === 'final' || msg.type === 'commit' || msg.type === 'replace') && state !== 'connecting') {
+      onText({ words: msg.words, replace: msg.type === 'replace', sessionText: msg.sessionText, text: String(msg.text || ''), final: true, beginMs: Number(msg.beginMs) || 0, endMs: Number(msg.endMs) || 0 });
+    } else if (msg.type === 'eou') {
+      onEou(msg);
     } else if (msg.type === 'error') {
       close(String(msg.message || '本地流式转写失败'));
     } else if (msg.type === 'closed') {
