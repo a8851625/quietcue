@@ -16,21 +16,27 @@
     "gate:ci": "node scripts/gates/ci-evidence.js",
     "gate:delivery": "node scripts/gates/delivery-bind.js",
     "icons": "node scripts/make-icons.js",
-    "dist:mac": "electron-builder --mac --arm64",
-    "dist:mac:x64": "electron-builder --mac --x64",
-    "dist:mac:signed": "electron-builder --config electron-builder.signed.js --mac --arm64",
-    "dist:win": "electron-builder --win --x64"
+    "dist:mac": "electron-builder --mac --arm64 --publish never",
+    "dist:mac:x64": "electron-builder --mac --x64 --publish never",
+    "dist:mac:signed": "electron-builder --config electron-builder.signed.js --mac --arm64 --publish never",
+    "dist:win": "electron-builder --win --x64 --publish never",
+    "check:delivery": "node scripts/delivery-config.js",
+    "check:bundle": "node scripts/check-mac-bundle.js",
+    "check:release": "node scripts/release-manifest.js",
+    "verify:local": "node scripts/local-validation.js"
   },
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/stargif/quietcue.git"
+    "url": "https://github.com/a8851625/quietcue.git"
   },
-  "homepage": "https://github.com/stargif/quietcue#readme",
+  "homepage": "https://github.com/a8851625/quietcue#readme",
   "type": "commonjs",
   "devDependencies": {
+    "@electron/asar": "3.4.1",
     "electron": "45.6.1",
-    "electron-builder": "26.18.0"
+    "electron-builder": "26.18.0",
+    "js-yaml": "4.3.3"
   },
   "build": {
     "appId": "local.quietcue.app",
@@ -41,7 +47,7 @@
     },
     "publish": {
       "provider": "github",
-      "owner": "stargif",
+      "owner": "a8851625",
       "repo": "quietcue"
     },
     "files": [

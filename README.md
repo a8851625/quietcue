@@ -22,7 +22,7 @@
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| macOS（Apple 芯片） | `QuietCue-mac-arm64.dmg` | 拖进"应用程序"。没有 Apple 开发者签名，第一次打开要在"访达"里**右键 → 打开**，或到 系统设置 → 隐私与安全性 → "仍要打开" |
+| macOS（Apple 芯片） | `QuietCue-mac-arm64.dmg` | 拖进"应用程序"。默认开发包为 ad-hoc；稳定签名/公证包仍待人工验证与批准发布。未公证开发包首次打开可能需要访达右键打开 |
 | Windows 10/11 x64 | `QuietCue-Setup.exe` | 安装版。SmartScreen 拦截时点"更多信息 → 仍要运行" |
 | Windows 10/11 x64 | `QuietCue-portable.exe` | 免安装，双击就能运行 |
 
@@ -82,7 +82,7 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 - **麦克风**：在引导里授权，或第一次开始监听时系统会询问，点允许。
 - **屏幕与系统录音**：抓系统声音要用到它（只取声音，不保存画面）。第一次会弹出授权，或者到 设置 → 声音来源 点"打开系统设置"，勾上 QuietCue，然后**重启应用**。
-- 安装包没有 Apple 开发者签名，**升级或重装后**系统会把它当成新应用：需要重新授权上面两项，已保存的 API Key 也可能读不出来（设置页会提示），重新填一次即可。
+- 默认 ad-hoc 开发包升级或重装可能需要重新授权，已保存的 API Key 也可能无法解密。稳定 Developer ID 同身份替换是否保留 Keychain/TCC 须按 [同身份重建说明](docs/local-rebuild.md) 实测；首次切换身份可能仍需重新授权/填 Key。
 
 ### Windows 权限
 
@@ -241,7 +241,7 @@ hosted CI 的单测与 E2E 使用生成的确定性音频和可控 mock 服务�
 
 **模型名报错**：DeepSeek 的模型名会更新，在 设置 → 模型 里改成官方文档里的新名字。
 
-**怎么更新**：启动时会到 GitHub 看有没有新版本，不会自动下载，可以在 设置 → 更新 里关掉。Windows 安装版点一下就能下载并更新；Windows 便携版和没有签名的 macOS 版会打开下载页，要自己下载替换。
+**怎么更新**：可在设置关闭启动检查，或点击“本次停用更新”停止本次运行的下载/安装。更新来自 `a8851625/quietcue`，下载与安装分别需要点击确认；失败可重试检查或打开下载页。macOS 自更新还需要稳定签名和人工批准的构建开关，本轮默认关闭；Windows 便携版与无更新资格的包打开下载页。失败不安装，不绕过签名/完整性校验。人工回滚/停用方案见 [发布清单](docs/release-checklist.md)。
 
 ---
 
@@ -303,18 +303,20 @@ Features E2E 默认明确跳过真实录屏，只在测试宿主模拟截图；�
 
 启动 E2E 在主进程创建窗口前通过调试器注册观察，记录 ready-to-show，采集 show 和启动完成时的真实窗口图像，检查浅色背景及保存设置后的再次启动；不替换主题、IPC 或权限接口。可传入打包后的可执行文件，命令见[同身份重建说明](docs/local-rebuild.md)。PNG/JSON 和进程退出记录写入指定证据目录；截图不能证明每个中间视频帧，未签名诊断包也不能替代稳定签名、安装和 Key/TCC 验证。CI 在原有 E2E job 中增量运行源码启动测试，并保存冷启动/重启的图像、观察 JSON 与进程日志，保留所有现有门禁。
 
-### 签名和发布
+### 签名、发布与诊断
 
-`npm run dist:mac` 打的包没有正式签名。稳定本地签名的配置方案及人工验证步骤见 [同身份重建说明](docs/local-rebuild.md)，本轮没有执行真实签名/安装/Key/TCC 验证；本地签名不自动授予更新资格。加入 Apple Developer Program 后，在钥匙串装好 "Developer ID Application" 证书，再打签名并公证的包：
+`npm run dist:mac` 仍产出 ad-hoc 开发包；所有 `dist:*` 入口均带 `--publish never`。`electron-builder.signed.js` 要求完整 `CSC_NAME=Developer ID Application: … (TEAMID)` 与匹配的公证团队，启用 hardened runtime、固定 entitlements、强制签名/公证，缺凭据明确非零退出，签名失败不回退。由操作者安全注入 `CSC_NAME`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD`、`APPLE_TEAM_ID` 后人工执行 `npm run dist:mac:signed`，不在命令行/日志写密码或提交证书。当前版本仍为 `1.2.1`、appId 仍为 `local.quietcue.app`；本轮不改版本、不创建 tag/Release、不上传产物。
 
 ```bash
-APPLE_ID=你的账号 APPLE_APP_SPECIFIC_PASSWORD=App专用密码 APPLE_TEAM_ID=团队编号 npm run dist:mac:signed
+npm run check:delivery                         # 无凭据配置校验；不是签名证据
+node test/e2e-delivery.js ../evidence/delivery  # 真实 main/IPC + 合成秘密/保存对话框 fixture
+node scripts/local-validation.js --mode device-plan \
+  --checklist docs/manual-acceptance.example.json --output ../evidence/manual-plan.json
 ```
 
-发布新版本时先改 `package.json` 的版本号，GitHub 标签用 `v版本号`。除了安装包，还要把 `dist` 里的这些文件一起传到 Release，应用内更新才能用：
+设置 → 服务与诊断 → **导出脱敏诊断**，由用户选择本地 JSON。仅导出应用/版本/平台、权限查询结果、引擎/服务状态、更新状态和最多 80 条分类事件；未知权限保留 unknown，识别质量保留 UNMEASURED。不会导出 Key/token、完整设置/环境、原始错误/堆栈、URL、音频、截图、会话或资料正文，也不发送远程遥测。启动异常的有限分类记录保存在 userData 下 `diagnostics/events.json`，UI 无法启动时可人工取得；不覆盖原始系统日志。目录不可写时仍需系统日志辅助定位。
 
-- Windows：`latest.yml`、`QuietCue-Setup.exe.blockmap`
-- macOS（签名版）：`latest-mac.yml`、`QuietCue-mac-arm64.zip`、`QuietCue-mac-arm64.zip.blockmap`
+hosted CI 增量执行诊断接线 E2E 和 **无签名 macOS 目录包结构/启动检查**，验证 bundle id/版本、权限说明、entitlements 配置、ASAR 与 Mach-O。它不证明真实签名、公证、真实模型或设备权限。真实模型/屏幕验证入口及两次同身份安装步骤见 [本机重建与验证](docs/local-rebuild.md)，发布文件/哈希、更新启用、失败/停用/人工回滚见 [发布清单](docs/release-checklist.md)。M1 签名与替换、M2 真机模型/音频/权限、M3 正式发布/更新均为 **MANUAL_PENDING**，不阻断工程自动交付；没有这些实操证据，不宣称生产可用。
 
 调试用的环境变量：`QC_NO_PROTECT=1` 关闭防录屏，`QC_DEMO=1` 载入演示数据（这两个只在源码运行时生效，打包后的应用会忽略），`QC_USER_DATA=目录` 使用独立的设置目录。
 

@@ -35,6 +35,9 @@ jobs:
       - name: TinyASR distributable resource smoke (offline)
         run: node scripts/check-tinyasr-resources.js
 
+      - name: Delivery configuration (no signing credentials)
+        run: npm run check:delivery
+
   e2e:
     name: Gate / E2E
     runs-on: ubuntu-22.04
@@ -80,6 +83,8 @@ jobs:
 
       - name: E2E TinyASR (real application main, deterministic Worker and offline imports)
         run: xvfb-run -a --server-args="-screen 0 1280x1024x24" node test/e2e-tinyasr.js
+      - name: E2E Delivery (real main and IPC, synthetic secrets, native picker fixture)
+        run: xvfb-run -a --server-args="-screen 0 1280x1024x24" node test/e2e-delivery.js
       - name: Unsigned Linux directory package and TinyASR resource inclusion
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -87,9 +92,45 @@ jobs:
           npx electron-builder --linux --dir --config.directories.output="${{ runner.temp }}/quietcue-tinyasr-package"
           xvfb-run -a node scripts/check-tinyasr-resources.js "${{ runner.temp }}/quietcue-tinyasr-package/linux-unpacked/resources/app.asar"
 
+  mac-bundle:
+    name: Gate / macOS Bundle (unsigned structure)
+    # Standard hosted ARM64 image; macos-14 is no longer supported.
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check:delivery
+      - name: Unsigned directory package; publishing and notarization disabled
+        run: npx electron-builder --config electron-builder.unsigned.js --mac --arm64 --dir --publish never --config.directories.output="${{ runner.temp }}/quietcue-mac-package"
+      - name: Bundle id, version, permissions, entitlements, ASAR and Mach-O executable
+        run: node scripts/check-mac-bundle.js "${{ runner.temp }}/quietcue-mac-package/mac-arm64/QuietCue.app"
+      - name: Packaged startup observations (no hardware/model/signature claims)
+        run: node test/e2e-first-frame.js "${{ runner.temp }}/quietcue-mac-startup" "${{ runner.temp }}/quietcue-mac-package/mac-arm64/QuietCue.app/Contents/MacOS/QuietCue"
+      - name: Preserve unsigned package startup observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-macos-startup
+          path: |
+            ${{ runner.temp }}/quietcue-mac-startup/cold/*.png
+            ${{ runner.temp }}/quietcue-mac-startup/cold/frames.json
+            ${{ runner.temp }}/quietcue-mac-startup/cold/process.log
+            ${{ runner.temp }}/quietcue-mac-startup/cold/exit.json
+            ${{ runner.temp }}/quietcue-mac-startup/restart/*.png
+            ${{ runner.temp }}/quietcue-mac-startup/restart/frames.json
+            ${{ runner.temp }}/quietcue-mac-startup/restart/process.log
+            ${{ runner.temp }}/quietcue-mac-startup/restart/exit.json
+
   gate-passed:
     name: Gate / Gate Passed (aggregated)
-    needs: [unit, e2e]
+    needs: [unit, e2e, mac-bundle]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -97,9 +138,10 @@ jobs:
         env:
           UNIT: ${{ needs.unit.result }}
           E2E: ${{ needs.e2e.result }}
+          MAC_BUNDLE: ${{ needs.mac-bundle.result }}
         run: |
           failed=0
-          for item in "unit:$UNIT" "e2e:$E2E"; do
+          for item in "unit:$UNIT" "e2e:$E2E" "mac-bundle:$MAC_BUNDLE"; do
             name="${item%%:*}"
             result="${item##*:}"
             echo "$name = $result"

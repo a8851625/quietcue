@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- 固定 Developer ID 身份/团队约束、强制签名公证与 entitlements；所有打包入口默认禁止发布，签名缺凭据明确阻断。增加无签名 macOS 包结构/启动 CI 门禁。
+- 将仓库与更新源统一为 a8851625/quietcue；macOS 更新默认需额外人工批准开关，下载/安装分别确认，补充原生签名校验等待、失败重试和本次停用。
+- 增加本地脱敏诊断 JSON 导出及有界启动/服务/更新分类记录，排除秘密、原始日志和资料正文。
+- 增加发布文件/哈希/blockmap 覆盖校验、本机/self-hosted 验证入口与人工证据模板；稳定签名/公证、同身份安装、真实模型/设备和正式发布仍为 MANUAL_PENDING。
+
 - 修复本机离线 ASR 被 LLM Key 校验阻止：关闭自动回答后可独立监听，语音跟随无需 LLM Key；AI 回答和云端 ASR 保留认证检查。
 - 增加本机轻量 tinyasr WASM Worker、固定版本模型下载/离线导入/删除、状态与显式 Qwen/FunASR 降级。保留原默认引擎；partial/commit/replace/EOU、词级时间戳、语言检测重放与背景偏置贯通监听/跟随。
 - 增加协议 fixture E2E、真实 WASM 资源检查与 tinyasr 基准入口。真实语音质量、设备性能、签名/公证/权限/发布为 MANUAL_PENDING；不代表替代 Qwen3 或生产可用。
