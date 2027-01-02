@@ -146,7 +146,9 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 ## 转写加速与本地流式
 
-新增 **本机轻量 tinyasr** 选项：无需部署服务或填写 ASR Key，首次按需下载/离线导入中文、Silero VAD 与 tinylid 模型后可断网转写。关闭“自动回答”后，监听无需 LLM Key；语音跟随也无需 LLM Key。AI 回答仍需配置 LLM。原默认引擎保留，Qwen/FunASR 继续作为高准确/显式兜底选项。设置显示下载进度、版本、状态与解压磁盘占用，缺失/损坏时提示修复或按配置降级。中文下载约 35.5 MiB；英文与 tinypar 为可选模型，不将所有语言模型放入安装包。真实质量/设备性能未测，不宣称替代 Qwen3。[操作、基准门槛与限制](docs/tinyasr.md)，[Apache-2.0 / YODAS CC BY 3.0 / Silero MIT 归属](src/vendor/tinyasr/NOTICE)。
+新增 **本机轻量 tinyasr** 选项：无需部署服务或填写 ASR Key，首次按需下载/离线导入中文、Silero VAD 与 tinylid 模型后可断网转写。关闭“自动回答”后，监听无需 LLM Key；语音跟随也无需 LLM Key。AI 回答仍需配置 LLM。原默认引擎保留，Qwen/FunASR 继续作为可选/显式兜底路径。设置显示下载进度、版本、状态与解压磁盘占用，缺失/损坏时提示修复或按配置降级。中文下载约 35.5 MiB；英文与 tinypar 为可选模型，不将所有语言模型放入安装包。真实质量/设备性能未测，不宣称替代 Qwen3。[操作、基准门槛与限制](docs/tinyasr.md)，[Apache-2.0 / YODAS CC BY 3.0 / Silero MIT 归属](src/vendor/tinyasr/NOTICE)。
+
+迭代六决策为 **KEEP_DEFAULT / MANUAL_PENDING**：当前没有任务提供的授权真实语料/模型运行证据，中文、英文、混说、远场/噪声和术语的质量/性能均为 UNMEASURED；保留 `deepseek` 默认和 `qwen` 桥接默认。tinyasr 在设置/引导中标为离线/低资源可选、非默认；低资源定位尚无 CPU/内存/耗电优势结论。新增 `benchmark:corpus`、`benchmark:plan` 和 `benchmark:decision`，跑测前确认固定门槛及多文件/说话人/语言覆盖，按质量、响应、端到端和资源分别拒绝不公平比较。真实音频/转写/完整报告仅留本机，`--summary` 输出脱敏聚合摘要；[完整执行方案与可复现命令](docs/tinyasr.md#可复现基准本地--self-hosted)。
 
 设置 → 语音转写 → 高级设置提供这些选项：
 

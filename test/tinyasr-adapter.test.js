@@ -90,7 +90,7 @@ test('tinyasr benchmark: corrected full transcript, actual engine, resource metr
   const summary = aggregate([{ ...r, status: 'success' }, { status: 'failure' }]); assert.equal(summary.failureRate, .5); assert.equal(summary.wasmMemoryBytes.avg, 100);
   const conditions = { corpusHash: 'x', runs: 3, hardware: { arch: 'arm64' }, realtime: true, chunkMs: 100, mode: 'balanced', language: 'zh', transport: 'stream', engine: 'tinyasr', engineVersion: '10', modelVersion: 'r1' };
   const other = { conditions: { ...conditions, engine: 'funasr', modelVersion: 'r2' }, summary: {} };
-  assert.equal(compareEngines({ conditions, summary }, other).status, 'MEASURED');
+  assert.equal(compareEngines({ conditions, summary }, other).status, 'UNMEASURED'); // legacy report lacks timing/context/backend conditions
   assert.equal(compareEngines({ conditions, summary }, { ...other, conditions: { ...other.conditions, transport: 'rest' } }).status, 'INCOMPATIBLE');
   await assert.rejects(transcribeTiny({ fileData, manager: {}, openStream: async opts => { queueMicrotask(() => opts.onStart({ adapter: 'qwen' })); return { close() {} }; }, realtime: false }), /不一致/);
 });

@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "accepted": false,
+  "thresholdsHash": "REPLACE_WITH_CANONICAL_SHA256_BEFORE_RUNNING",
+  "confirmedAt": "REPLACE_WITH_UTC_ISO_TIMESTAMP_BEFORE_RUNNING",
+  "coverage": {
+    "minFilesPerGroup": 2,
+    "minSpeakersPerGroup": 2,
+    "minDurationMsPerGroup": 10000,
+    "minRuns": 3
+  }
+}
