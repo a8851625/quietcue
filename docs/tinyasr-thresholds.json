@@ -1,0 +1,8 @@
+{
+  "cer": 0.2,
+  "failureRate": 0,
+  "firstDeltaMs.p95": 1500,
+  "finalLatencyMs.p95": 2500,
+  "rtf.avg": 1,
+  "wasmMemoryBytes.p95": 268435456
+}

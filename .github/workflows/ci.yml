@@ -30,6 +30,11 @@ jobs:
       - name: Streaming adapter, scene triggers, budget and corpus regression (mock only)
         run: node --test test/asr-adapter.test.js test/asr-regression.test.js test/scenes-trigger.test.js test/prompt-budget.test.js
 
+      - name: TinyASR model transactions, Worker protocol and real WASM smoke
+        run: node --test test/tinyasr-models.test.js test/tinyasr-adapter.test.js
+      - name: TinyASR distributable resource smoke (offline)
+        run: node scripts/check-tinyasr-resources.js
+
   e2e:
     name: Gate / E2E
     runs-on: ubuntu-22.04
@@ -72,6 +77,15 @@ jobs:
 
       - name: E2E Features (deterministic audio and screen fixtures)
         run: xvfb-run -a --server-args="-screen 0 1280x1024x24" node test/e2e-features.js
+
+      - name: E2E TinyASR (real application main, deterministic Worker and offline imports)
+        run: xvfb-run -a --server-args="-screen 0 1280x1024x24" node test/e2e-tinyasr.js
+      - name: Unsigned Linux directory package and TinyASR resource inclusion
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          npx electron-builder --linux --dir --config.directories.output="${{ runner.temp }}/quietcue-tinyasr-package"
+          xvfb-run -a node scripts/check-tinyasr-resources.js "${{ runner.temp }}/quietcue-tinyasr-package/linux-unpacked/resources/app.asar"
 
   gate-passed:
     name: Gate / Gate Passed (aggregated)

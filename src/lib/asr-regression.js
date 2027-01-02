@@ -38,7 +38,7 @@ async function transcribeWs({ url, key = '', fileData, realtime = true, chunkMs 
       onStatus: ev => { if (ev.degraded) done(new Error('引擎降级，本次不能作为指定引擎回归')); },
       onText: ev => {
         if (ev.text && started !== null && first === null) first = Math.max(0, performance.now() - started);
-        if (ev.final && ev.text) { text += ev.text; finalAt = performance.now(); }
+        if (ev.final && (ev.text || ev.replace)) { text = ev.sessionText ?? (ev.replace ? ev.text : text + ev.text); finalAt = performance.now(); }
       },
       onError: message => done(new Error(message)), onClose: () => done(),
       onStart: async info => {
@@ -77,6 +77,7 @@ function aggregate(rows) {
     failureRate: rows.length ? (rows.length - ok.length) / rows.length : null,
     cer: chars ? measured.reduce((n, r) => n + r.errors, 0) / chars : null, cerAttempts: measured.length,
     firstDeltaMs: stats(ok.map(r => r.firstDeltaMs)), finalLatencyMs: stats(ok.map(r => r.finalLatencyMs)),
+    loadMs: stats(ok.map(r => r.loadMs)), wasmMemoryBytes: stats(ok.map(r => r.wasmMemoryBytes)), workerHeapBytes: stats(ok.map(r => r.workerHeapBytes)), workerCpuMs: stats(ok.map(r => r.workerCpuMs)), processCpuMs: stats(ok.map(r => r.processCpuMs)), processRssBytes: stats(ok.map(r => r.processRssBytes)),
     latencyMs: stats(ok.map(r => r.latencyMs)), rtf: stats(ok.map(r => r.rtf)),
   };
 }

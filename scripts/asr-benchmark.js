@@ -8,6 +8,8 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { transcribeTiny, compareEngines } = require('../src/lib/tinyasr-benchmark');
+const { source } = require('../src/lib/tinyasr-models');
 const { runRegression, transcribeWs, hash } = require('../src/lib/asr-regression');
 const { createSSEParser } = require('../src/lib/sse');
 const { createTranscriptionCollector } = require('../src/lib/transcribe-stream');
@@ -91,8 +93,10 @@ async function transcribeFile({ url, key, model, language, stream, filePath, fil
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  const transport = args.transport || 'rest';
-  if (!['rest', 'ws'].includes(transport)) throw new Error('transport 必须为 rest 或 ws');
+  const tiny = args.engine === 'tinyasr';
+  const transport = args.transport || (tiny ? 'stream' : 'rest');
+  if (!['rest', 'ws', 'stream'].includes(transport) || transport === 'stream' && !tiny) throw new Error('transport 必须为 rest / ws，tinyasr 使用 stream');
+  if (tiny && (!args['model-dir'] || transport !== 'stream')) throw new Error('tinyasr 需要 --model-dir 缓存目录，transport=stream');
   const url = args.url || (transport === 'ws' ? 'ws://127.0.0.1:8041/v1/asr/stream' : 'http://127.0.0.1:8000/v1/audio/transcriptions');
   const key = args.key || process.env.QWEN_API_KEY || process.env.ASR_API_KEY || '';
   let manifest, baseDir;
@@ -106,14 +110,15 @@ async function main() {
   }
   const thresholds = args.thresholds ? JSON.parse(fs.readFileSync(args.thresholds, 'utf8')) : {};
   const baseline = args.baseline ? JSON.parse(fs.readFileSync(args.baseline, 'utf8')) : null;
-  const model = args.model || 'qwen3-asr';
+  const model = args.model || (tiny ? 'tinyasr' : 'qwen3-asr');
   const chunkMs = args['chunk-ms'] === undefined ? 100 : Number(args['chunk-ms']);
   const mode = args.mode || 'balanced';
   const report = await runRegression({ manifest, baseDir, runs: args.runs === undefined ? 1 : Number(args.runs), thresholds, baseline,
-    conditions: { transport, model, mode, chunkMs, stream: Boolean(args.stream), engine: args.engine || 'UNMEASURED', engineVersion: args['engine-version'] || 'UNMEASURED', modelVersion: args['model-version'] || 'UNMEASURED', realtime: transport === 'ws' && !args['no-realtime'], language: args.language || '', hardware: { platform: os.platform(), arch: os.arch(), cpu: os.cpus()[0]?.model, memory: os.totalmem() } },
+    conditions: { transport, model, mode, chunkMs, stream: Boolean(args.stream), engine: args.engine || 'UNMEASURED', engineVersion: tiny ? String(source.apiVersion) : args['engine-version'] || 'UNMEASURED', modelVersion: tiny ? source.modelRevision : args['model-version'] || 'UNMEASURED', timing: transport === 'rest' ? 'upload-start' : 'first-voiced-chunk/audio-delivery-end', loadPolicy: tiny ? 'cold-worker-per-attempt' : 'external-service', realtime: transport !== 'rest' && !args['no-realtime'], language: args.language || '', hardware: { platform: os.platform(), arch: os.arch(), cpu: os.cpus()[0]?.model, memory: os.totalmem() } },
     command: process.argv.slice(2).map((v, i, arr) => arr[i - 1] === '--key' ? '[REDACTED]' : v),
-    recognize: transport === 'ws' ? input => transcribeWs({ ...input, url, key, model, mode, language: args.language || input.file.language || '', expectAdapter: ['funasr', 'qwen'].includes(args.engine) ? args.engine : '', chunkMs, realtime: !args['no-realtime'] }) : input => transcribeFile({ ...input, url, key, model, language: args.language || input.file.language || '', stream: Boolean(args.stream) }),
+    recognize: tiny ? input => transcribeTiny({ ...input, modelDir: args['model-dir'], language: args.language || input.file.language || 'zh-Hans', chunkMs, realtime: !args['no-realtime'] }) : transport === 'ws' ? input => transcribeWs({ ...input, url, key, model, mode, language: args.language || input.file.language || '', expectAdapter: ['funasr', 'qwen'].includes(args.engine) ? args.engine : '', chunkMs, realtime: !args['no-realtime'] }) : input => transcribeFile({ ...input, url, key, model, language: args.language || input.file.language || '', stream: Boolean(args.stream) }),
   });
+  if (args.compare) { report.engineComparison = compareEngines(report, JSON.parse(fs.readFileSync(args.compare, 'utf8'))); if (report.engineComparison.status !== 'MEASURED') report.exitCode = 1; }
   const output = JSON.stringify(report, null, 2);
   if (args.output) fs.writeFileSync(args.output, output + '\n');
   console.log(output);

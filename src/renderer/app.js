@@ -297,12 +297,12 @@
     return true;
   }
 
-  // 转写和回答还缺哪些 Key，返回 [{ name: 设置项, label }]
-  function missingKeys() {
+  // 只检查本次操作会用到的服务；语音跟随不生成回答。
+  function missingKeys({ answer = S.autoAnswer } = {}) {
     const has = (k) => Boolean(String(S[k] || '').trim());
     const out = [];
-    if (!has('deepseekKey') && !window.QCUI.isLocal(S.deepseekBaseUrl)) out.push({ name: 'deepseekKey', label: 'DeepSeek API Key' });
-    if (S.asrProvider === 'openai' && !has('asrKey') && !window.QCUI.isLocal(S.asrBaseUrl)) out.push({ name: 'asrKey', label: '转写服务 API Key' });
+    if ((answer || S.asrProvider === 'deepseek') && !has('deepseekKey') && !window.QCUI.isLocal(S.deepseekBaseUrl)) out.push({ name: 'deepseekKey', label: 'DeepSeek API Key' });
+    if (S.asrProvider === 'openai' && S.asrAdapter !== 'tinyasr' && !has('asrKey') && !window.QCUI.isLocal(S.asrBaseUrl)) out.push({ name: 'asrKey', label: '转写服务 API Key' });
     if (isRealtime() && !has('rtUrl')) out.push({ name: 'rtUrl', label: '实时转写接口地址' });
     if (isRealtime() && !has('rtKey')) out.push({ name: 'rtKey', label: '实时转写 API Key' });
     return out;
@@ -320,8 +320,8 @@
 
   // 监听中改这些不会马上生效，要重新开始监听
   function listenSettings() {
-    const { captureMic, captureSystem, micDeviceId, asrProvider, asrStreamUrl, asrMode, asrAdapter, asrEngineUrl } = S;
-    return { captureMic, captureSystem, micDeviceId, asrProvider, asrStreamUrl, asrMode, asrAdapter, asrEngineUrl };
+    const { captureMic, captureSystem, micDeviceId, asrProvider, asrStreamUrl, asrMode, asrAdapter, asrEngineUrl, tinyasrLanguage, tinyasrFallback } = S;
+    return { captureMic, captureSystem, micDeviceId, asrProvider, asrStreamUrl, asrMode, asrAdapter, asrEngineUrl, tinyasrLanguage, tinyasrFallback };
   }
 
   const listeningRealtime = () => state.listenSources.asrProvider === 'realtime';
@@ -497,8 +497,10 @@
     return raw && !validateAsrStreamUrl(raw) ? raw : '';
   }
 
+  function isTiny(src = state.listenSources || S) { return src.asrProvider === 'tinyasr' || src.asrProvider === 'openai' && src.asrAdapter === 'tinyasr'; }
+
   function listeningLocalStream() {
-    return Boolean(state.listenSources && state.listenSources.asrProvider === 'openai' && !state.localStreamDown && localStreamUrl());
+    return Boolean(state.listenSources && !state.localStreamDown && (isTiny() || state.listenSources.asrProvider === 'openai' && localStreamUrl()));
   }
 
   // provider：用哪家转写。监听和跟随途中改设置，要到重新开始才换
@@ -872,6 +874,9 @@
       return;
     }
     if (!res || !res.ok) {
+      if (local && isTiny()) {
+        delete live[who]; stopListening(); showStatus(res?.error || 'tinyasr 无法启用，请下载/导入模型或配置兜底', 'error'); return;
+      }
       if (local) {
         state.localStreamDown = true;
         delete live[who];
@@ -921,6 +926,7 @@
     delete live[who];
     reconnecting.delete(who);
     if (!reconnecting.size) hideStatusIf(reconnectNotice);
+    clearTimeout(ch.tinyTimer);
     if (!ch.id) return dropLiveLine(ch); // 还没连上，openLive 发现换了通道会自己关掉
     ch.closed = true;
     closing.set(ch.id, ch);
@@ -932,9 +938,13 @@
     if (ev.who === 'follow') return onFollowEvent(ev);
     const ch = closing.get(ev.id) || live[ev.who];
     if (!ch || ch.id !== ev.id) return;
-    if (ev.type === 'text') onLiveText(ev.who, ch, ev);
+    if (ev.type === 'text') { if (ev.adapter === 'tinyasr') onTinyText(ev.who, ch, ev); else onLiveText(ev.who, ch, ev); }
+    else if (ev.type === 'eou') {
+      ch.tinyUnconfirmed = ev.probability <= .5;
+      if (ch.tinyConfirmed && !ch.tinyUnconfirmed) armTinyLine(ch);
+    }
     else if (ev.type === 'started') {
-      ch.openedAt = Date.now();
+      ch.openedAt = Date.now(); ch.adapter = ev.adapter;
       reconnecting.delete(ev.who);
       if (!reconnecting.size) hideStatusIf(reconnectNotice);
     } else if (ev.type === 'status') {
@@ -946,8 +956,10 @@
   }
 
   function onLiveClosed(who, ch, id) {
-    closing.delete(id);
+    closing.delete(id); clearTimeout(ch.tinyTimer);
+    if (ch.adapter === 'tinyasr' && ch.tinyConfirmed && !ch.error) settleTinyLine(ch);
     if (ch.closed || live[who] !== ch) return dropLiveLine(ch);
+    if (ch.kind === 'local' && isTiny()) { delete live[who]; dropLiveLine(ch); stopListening(); showStatus(ch.error || 'tinyasr 已停止，请恢复模型后重新监听', 'error'); return; }
     if (ch.kind === 'local') {
       // 本地流式连接失败：退回整句转写，不无限重连
       state.localStreamDown = true;
@@ -969,6 +981,43 @@
     }, 1000 * (ch.retries + 1));
   }
 
+  function settleTinyLine(ch) {
+    clearTimeout(ch.tinyTimer);
+    if (!ch.line || !ch.tinyConfirmed) return;
+    const line = ch.line;
+    if (ch.tinyUnconfirmed) line.unconfirmed = true;
+    ch.tinyLines ||= []; ch.tinyLines.push(line);
+    ch.tinySettled = ch.tinyFull.length;
+    finishLiveLine(ch, ch.tinyConfirmed, Date.now()); ch.tinyConfirmed = '';
+  }
+  function armTinyLine(ch) {
+    clearTimeout(ch.tinyTimer);
+    // EOU assists the existing pause/scene policy; only committed words can settle.
+    ch.tinyTimer = setTimeout(() => settleTinyLine(ch), effectiveScene().pauseMs);
+  }
+  function onTinyText(who, ch, ev) {
+    ch.adapter = 'tinyasr';
+    if (!ch.startedAt) ch.startedAt = Date.now() - (ev.endMs || 0);
+    ch.tinyFull = ev.sessionText || '';
+    if (ev.replace) {
+      clearTimeout(ch.tinyTimer);
+      const owned = [...(ch.tinyLines || []), ...(ch.line ? [ch.line] : [])].filter(l => state.lines.includes(l));
+      if (owned.length && ch.tinyLines?.length) {
+        const first = owned[0]; first.text = cleanTranscript(ev.text); first.partial = ''; first.pending = false; first.words = ev.words;
+        for (const line of owned.slice(1)) removeLine(line);
+        ch.tinyLines = [first]; ch.line = null; ch.tinySettled = ev.text.length; ch.tinyConfirmed = '';
+        renderTranscript(); queueSaveSession(); return; // correction never schedules a second answer
+      }
+      ch.tinySettled = 0;
+    }
+    const confirmed = ch.tinyFull.slice(ch.tinySettled || 0).trim();
+    ch.tinyConfirmed = confirmed;
+    const text = ev.final ? confirmed : [confirmed, ev.text].filter(Boolean).join(ev.words?.[0]?.join ? '' : ' ');
+    onLiveText(who, ch, { ...ev, text, final: false });
+    if (ev.final && confirmed) { ch.tinyUnconfirmed = false; armTinyLine(ch); }
+    else if (ev.text) clearTimeout(ch.tinyTimer);
+  }
+
   function onLiveText(who, ch, ev) {
     ch.stalled = false;
     if (!ch.line) {
@@ -978,7 +1027,8 @@
     }
     // 接过来的半句话，新连接没听出内容时保留原来的文字
     const text = ev.text.trim() || (ch.line === ch.carried ? ch.line.partial : '');
-    ch.line.partial = ev.final ? text : mergePartialText(ch.line.partial, text);
+    ch.line.words = ev.words || ch.line.words;
+    ch.line.partial = ev.final || ev.adapter === 'tinyasr' ? text : mergePartialText(ch.line.partial, text);
     ch.line.createdAt = Date.now(); // 还在出字，不算"转写太久没回来"
     if (!ev.final) return renderTranscript();
     const endAt = ev.endMs ? ch.startedAt + ev.endMs : Date.now() - effectiveScene().pauseMs;
@@ -1726,7 +1776,7 @@
   function canFollow() {
     if (state.paused) { showStatus('先点击继续，再开始跟随', 'info'); return false; }
     if (blockedByOnboard()) return false;
-    const missing = missingKeys();
+    const missing = missingKeys({ answer: false });
     if (missing.length) {
       askForKeys(missing);
       return false;
@@ -1740,7 +1790,7 @@
 
   async function startFollow() {
     const gen = ++follow.gen;
-    follow.provider = S.asrProvider;
+    follow.provider = isTiny(S) ? 'tinyasr' : S.asrProvider;
     const stale = () => gen !== follow.gen;
     if (!follow.follower) follow.follower = new ScriptFollower($('prompterEdit').value);
     seekFollow();
@@ -1754,7 +1804,7 @@
         stream,
         sensitivity: S.vadSensitivity,
         maxSilenceMs: S.pauseMs,
-        onAudio: (samples) => follow.streamId && window.qc.asrStreamPush(follow.streamId, samples, cap.isSpeaking()),
+        onAudio: (samples) => follow.streamId && (follow.provider === 'tinyasr' ? window.qc.localStreamPush : window.qc.asrStreamPush)(follow.streamId, samples, cap.isSpeaking()),
         onSegment: (_who, seg) => {
           if (!stale()) heardFollow(seg.samples.slice(-16 * FOLLOW_TAIL_MS), gen);
         },
@@ -1767,7 +1817,7 @@
       await cap.start();
       if (stale()) return cap.stop();
       follow.cap = cap;
-      if (follow.provider === 'realtime') {
+      if (['realtime', 'tinyasr'].includes(follow.provider)) {
         await openFollowStream(gen);
       } else {
         follow.timer = setInterval(() => {
@@ -1783,9 +1833,9 @@
   }
 
   async function openFollowStream(gen, opts) {
-    const res = await window.qc.asrStreamStart('follow', opts);
+    const res = await (follow.provider === 'tinyasr' ? window.qc.localStreamStart : window.qc.asrStreamStart)('follow', opts);
     if (gen !== follow.gen) {
-      if (res.ok) window.qc.asrStreamStop(res.id);
+      if (res.ok) (follow.provider === 'tinyasr' ? window.qc.localStreamStop : window.qc.asrStreamStop)(res.id);
       return;
     }
     if (!res.ok) throw new Error(res.error);
@@ -1802,14 +1852,14 @@
   function stopFollow() {
     follow.gen++;
     clearInterval(follow.timer);
-    if (follow.streamId) window.qc.asrStreamStop(follow.streamId);
+    if (follow.streamId) (follow.provider === 'tinyasr' ? window.qc.localStreamStop : window.qc.asrStreamStop)(follow.streamId);
     if (follow.cap) follow.cap.stop();
     Object.assign(follow, { cap: null, streamId: null, timer: null, next: null, target: null });
   }
 
   // 一次只发一个请求，等待期间只留最新的一段
   async function heardFollow(samples, gen) {
-    if (follow.provider === 'realtime') return;
+    if (['realtime', 'tinyasr'].includes(follow.provider)) return;
     if (follow.busy) {
       follow.next = samples;
       return;
@@ -1995,7 +2045,8 @@
     $('pauseValue').textContent = `${((S.pauseMs || 700) / 1000).toFixed(2).replace(/0$/, '')} 秒`;
     $('opacityValue').textContent = Math.round((S.opacity || 1) * 100) + '%';
     $('fontValue').textContent = (S.fontSize || 15) + 'px';
-    $('asrOpenaiFields').hidden = S.asrProvider !== 'openai';
+    $('asrOpenaiFields').hidden = S.asrProvider !== 'openai' && !(isTiny(S) && S.tinyasrFallback);
+    $('tinyasrFields').hidden = !isTiny(S);
     $('asrRealtimeFields').hidden = !isRealtime();
     $('secretWarning').hidden = !S.secretWarning;
     $('secretWarning').textContent = S.secretWarning || '';
@@ -2410,8 +2461,9 @@
     if (!el || !window.qc.getAsrMetrics) return;
     try {
       const m = await window.qc.getAsrMetrics();
+      const tiny = Object.entries(m.tinyasr || {}).map(([who, d]) => `${who} · 加载 ${d.loadMs == null ? '未知' : Math.round(d.loadMs)}ms · WASM ${d.wasmMemoryBytes == null ? '未知' : (d.wasmMemoryBytes / 1048576).toFixed(1) + 'MiB'} · 首字 ${d.firstDeltaMs == null ? '未知' : Math.round(d.firstDeltaMs)}ms · 最终 ${d.finalLatencyMs == null ? '未知' : Math.round(d.finalLatencyMs)}ms`).join('；');
       const mode = currentMode();
-      el.textContent = `转写模式：${mode.label || mode.name} · 请求 ${m.requests} · 成功 ${m.ok} · 失败 ${m.errors} · 取消 ${m.cancelled} · 降级 ${m.fallbacks} · p95 ${m.p95Ms}ms`;
+      el.textContent = `${tiny ? tiny + '；' : ''}转写模式：${mode.label || mode.name} · 请求 ${m.requests} · 成功 ${m.ok} · 失败 ${m.errors} · 取消 ${m.cancelled} · 降级 ${m.fallbacks} · p95 ${m.p95Ms}ms`;
     } catch (_) {
       /* ignore */
     }
@@ -2500,7 +2552,33 @@
     }
   }
 
+  async function refreshModels() {
+    if (!window.qc.modelStatus) return;
+    try {
+      const state = await window.qc.modelStatus();
+      $('modelSummary').textContent = `tinyasr API v${state.runtimeVersion} · 修订 ${state.modelRevision.slice(0, 12)} · 磁盘 ${(state.diskBytes / 1048576).toFixed(1)} MiB`;
+      $('modelList').innerHTML = state.models.map(m => `<div class="test-row"><span>${esc(m.id)} · ${esc(m.status)} · ${(m.bytes / 1048576).toFixed(1)} MiB · v${m.version}<br>${esc(m.archive)} · 下载 ${(m.archiveBytes / 1048576).toFixed(1)} MiB · ${esc(m.error || '')}</span><button type="button" class="mini" data-model="${m.id}" data-action="download">下载/更新</button><button type="button" class="mini" data-model="${m.id}" data-action="import">离线导入</button><button type="button" class="mini" data-model="${m.id}" data-action="remove">删除</button><button type="button" class="mini" data-model="${m.id}" data-action="cancel">取消</button></div>`).join('');
+    } catch (err) { $('modelResult').textContent = err.message; }
+  }
   function setupSettings() {
+    refreshModels();
+    $('btnTinyRequired').addEventListener('click', async e => {
+      e.target.disabled = true;
+      try { for (const id of ['silero-vad', 'tinylid', S.tinyasrLanguage === 'en' ? 'en' : 'zh', ...(S.tinyasrParagraph ? ['tinypar'] : [])]) { const result = await window.qc.downloadModel(id); if (!result.ok) throw new Error(result.error); } await refreshModels(); }
+      catch (err) { $('modelResult').textContent = err.message; } finally { e.target.disabled = false; }
+    });
+    window.qc.onModelProgress?.(ev => { $('modelResult').textContent = `${ev.id} · ${ev.phase} · ${Math.round(ev.received / ev.total * 100)}% · 解压 ${(ev.unpacked / 1048576).toFixed(1)} MiB`; });
+    $('modelList').addEventListener('click', async e => {
+      const btn = e.target.closest('[data-model]'); if (!btn) return;
+      btn.disabled = true;
+      try {
+        const fn = { download: window.qc.downloadModel, import: window.qc.importModel, remove: window.qc.removeModel, cancel: window.qc.cancelModel }[btn.dataset.action];
+        const result = await fn(btn.dataset.model);
+        $('modelResult').textContent = result?.error || (result?.cancelled ? '已取消' : '操作完成');
+        await refreshModels();
+      } catch (err) { $('modelResult').textContent = err.message; }
+      finally { btn.disabled = false; }
+    });
     const f = form();
     f.addEventListener('submit', (e) => e.preventDefault());
     const onField = (e) => {
@@ -2589,7 +2667,7 @@
     document.body.classList.remove('hud-minimal');
     $('obKey').value = S.deepseekKey || '';
     $('obAgree').checked = !!S.onboarded;
-    $('obMode').value = window.QCUI.isLocal(S.asrBaseUrl) || window.QCUI.isLocal(S.deepseekBaseUrl) ? 'local' : 'cloud';
+    $('obMode').value = isTiny(S) ? 'tinyasr' : window.QCUI.isLocal(S.asrBaseUrl) || window.QCUI.isLocal(S.deepseekBaseUrl) ? 'local' : 'cloud';
     showOnboardStep(step);
   }
 
@@ -2622,8 +2700,8 @@
       onboard.timer = setInterval(refreshPerms, 2000); // 用户在系统设置里改了，这里跟着更新
     }
     if (step === 2) {
-      $('obAsrName').textContent = isRealtime() ? '阿里云百炼' : S.asrProvider === 'openai' ? `你选的转写服务（${S.asrBaseUrl}）` : ' DeepSeek ';
-      $('obSilence').textContent = isRealtime() ? '静音也会上传' : '静音不上传';
+      $('obAsrName').textContent = isTiny(S) ? 'tinyasr 本机离线引擎' : isRealtime() ? '阿里云百炼' : S.asrProvider === 'openai' ? `你选的转写服务（${S.asrBaseUrl}）` : ' DeepSeek ';
+      $('obSilence').textContent = isTiny(S) ? '离线处理音频；兜底依设置' : isRealtime() ? '静音也会上传' : '静音不上传';
     }
     renderOnboard();
   }
@@ -2634,12 +2712,14 @@
     $('obProgress').textContent = `${step} / ${ONBOARD_STEPS}`;
     $('btnObClose').hidden = !S.onboarded; // 第一次必须走到使用须知
     $('btnObPrev').hidden = step === 1;
+    $('obCloudFields').hidden = isTiny(S);
+    $('obTinyHint').hidden = !isTiny(S);
     document.querySelectorAll('[data-grant]').forEach((btn) => {
       btn.hidden = Boolean(perms && perms[btn.dataset.grant] === 'granted');
     });
     const last = step === ONBOARD_STEPS;
     const done =
-      step === 1 ? Boolean(S.deepseekKey) : step === 2 ? !isMac() || Boolean(perms && perms.mic === 'granted' && perms.screen === 'granted') : true;
+      step === 1 ? isTiny(S) || Boolean(S.deepseekKey) : step === 2 ? !isMac() || Boolean(perms && perms.mic === 'granted' && perms.screen === 'granted') : true;
     const next = $('btnObNext');
     next.textContent = last ? '开始使用' : done ? '下一步' : '跳过这步';
     next.classList.toggle('primary', done);
@@ -2750,6 +2830,10 @@
       renderOnboard();
     });
     $('obMode').addEventListener('change', async () => {
+      if ($('obMode').value === 'tinyasr') {
+        await savePending(); S = { ...await window.qc.setSettings({ asrProvider: 'tinyasr', asrAdapter: 'tinyasr' }), ...pendingPatch };
+        fillSettingsForm(); renderOnboard(); refreshModels(); $('obDetectResult').textContent = '已选择离线 ASR；到设置下载或导入中文、Silero VAD、tinylid 模型。回答仍需配置 LLM。'; return;
+      }
       if ($('obMode').value === 'local') return discoverLocal('btnObDetect', 'obDetectResult');
       try { await savePending(); S = { ...await window.qc.useCloudServices(), ...pendingPatch }; fillSettingsForm(); renderOnboard(); }
       catch (_) { $('obDetectResult').textContent = '切换失败，请在设置中手动选择服务'; }

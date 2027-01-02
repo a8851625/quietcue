@@ -41,7 +41,11 @@ function normalizeSettings(raw, defaults) {
   if ('theme' in defaults) out.theme = normalizeTheme(out.theme);
   if ('asrScene' in defaults) out.asrScene = require('./scenes').normalizeScene(out.asrScene);
   if ('autoTrigger' in defaults) out.autoTrigger = require('./auto-trigger').normalizeTrigger(out.autoTrigger);
-  if ('asrAdapter' in defaults) out.asrAdapter = out.asrAdapter === 'funasr' ? 'funasr' : 'qwen';
+  if ('asrAdapter' in defaults) out.asrAdapter = ['qwen', 'funasr', 'tinyasr'].includes(out.asrAdapter) ? out.asrAdapter : 'qwen';
+  if ('tinyasrLanguage' in defaults) out.tinyasrLanguage = ['auto', 'zh-Hans', 'zh-Hant', 'en'].includes(out.tinyasrLanguage) ? out.tinyasrLanguage : defaults.tinyasrLanguage;
+  if ('tinyasrFallback' in defaults) out.tinyasrFallback = ['', 'qwen', 'funasr'].includes(out.tinyasrFallback) ? out.tinyasrFallback : '';
+  if ('tinyasrParagraph' in defaults) out.tinyasrParagraph = typeof out.tinyasrParagraph === 'boolean' ? out.tinyasrParagraph : defaults.tinyasrParagraph;
+  if ('asrProvider' in defaults) out.asrProvider = ['deepseek', 'openai', 'realtime', 'tinyasr'].includes(out.asrProvider) ? out.asrProvider : defaults.asrProvider;
   if ('asrEngineUrl' in defaults) {
     try { const u = new URL(out.asrEngineUrl); if (!['ws:', 'wss:'].includes(u.protocol) || u.username || u.password) throw new Error(); out.asrEngineUrl = u.href; }
     catch (_) { out.asrEngineUrl = defaults.asrEngineUrl; }

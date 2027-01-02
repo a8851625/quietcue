@@ -27,6 +27,8 @@ const { createAsrMetrics } = require('./lib/asr-metrics');
 const { getMode } = require('./lib/asr-modes');
 const { resolveScene } = require('./lib/scenes');
 const { validateAsrStreamUrl } = require('./lib/asr-stream-url');
+const { createModelManager } = require('./lib/tinyasr-models');
+const { openTinyAsrStream } = require('./lib/tinyasr-stream');
 const { openLocalAsrStream } = require('./lib/local-asr-stream');
 const { startServer: startLocalStreamServer } = require('../scripts/asr-stream-server');
 const { buildMessages, buildSummaryMessages } = require('./lib/prompt');
@@ -58,6 +60,9 @@ const windowState = require('./lib/window-state');
 const services = require('./lib/service-manager');
 const SECRET_KEYS = ['deepseekKey', 'asrKey', 'rtKey'];
 const asrMetrics = createAsrMetrics();
+const tinyModels = createModelManager({ root: path.join(app.getPath('userData'), 'tinyasr-models'), fetchImpl: (...args) => net.fetch(...args), onProgress: ev => sendToRenderer('models:progress', ev) });
+const tinyDiagnostics = new Map();
+const usingTiny = () => settings.asrProvider === 'tinyasr' || settings.asrProvider === 'openai' && settings.asrAdapter === 'tinyasr';
 const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
 const secretErrors = new Set();
 let secretsPlaintext = false;
@@ -1154,6 +1159,7 @@ function testRealtime() {
 
 // 本地流式 WebSocket：持续送 PCM，服务端用本地 Qwen3-ASR 做滑动窗口断句。
 function localStreamTarget() {
+  if (usingTiny()) return null;
   const raw = String(settings.asrStreamUrl || '').trim();
   if (!services.isLoopback(raw)) return null;
   const u = new URL(raw);
@@ -1187,6 +1193,7 @@ function localStreamOptions(opts = {}) {
 }
 
 function startLocalAsrStream(who, opts = {}) {
+  if (usingTiny()) return startTinyStream(who, opts);
   return ensureEmbeddedLocalServer().then(() => {
     const id = ++localStreamSeq;
     const send = (ev) => sendToRenderer('asr:event', { id, who, ...ev });
@@ -1218,6 +1225,34 @@ function startLocalAsrStream(who, opts = {}) {
     localStreams.set(id, stream);
     return id;
   });
+}
+
+async function startTinyStream(who, opts = {}) {
+  const id = ++localStreamSeq;
+  const effective = resolveScene(settings), mode = getMode(effective.asrMode);
+  const send = ev => sendToRenderer('asr:event', { id, who, ...ev });
+  const stream = await openTinyAsrStream({ manager: tinyModels, language: settings.tinyasrLanguage, paragraph: settings.tinyasrParagraph,
+    context: profiles.activeOf(settings)?.context || '', tinyFallback: settings.tinyasrFallback,
+    endpoint: `${trimSlash(settings.asrBaseUrl)}/audio/transcriptions`, apiKey: getSecret('asrKey'), model: settings.asrModel,
+    engineUrl: settings.asrEngineUrl, pauseMs: effective.pauseMs, sensitivity: effective.vadSensitivity,
+    partialIntervalMs: mode.streamPartialMs, fetchImpl: (...args) => net.fetch(...args),
+    onStart: info => send({ type: 'started', ...info }),
+    onText: t => { asrMetrics.bump(t.final ? 'finalEvents' : 'partialEvents'); send({ ...t, type: 'text' }); },
+    onEou: ev => send(ev),
+    onStatus: ev => { if (ev.degraded) asrMetrics.bump('fallbacks'); send(ev); },
+    onMetrics: ev => { tinyDiagnostics.set(who, { ...tinyDiagnostics.get(who), ...ev }); },
+    onError: message => send({ type: 'error', message, recoverable: false }),
+    onClose: () => { localStreams.delete(id); const d = tinyDiagnostics.get(who); if (d) tinyDiagnostics.set(who, { ...d, running: false }); send({ type: 'closed' }); },
+  });
+  localStreams.set(id, stream); tinyDiagnostics.set(who, { running: true, loadMs: null, wasmMemoryBytes: null, firstDeltaMs: null, finalLatencyMs: null });
+  return id;
+}
+async function testTinyModels() {
+  let resolveReady, rejectReady;
+  const ready = new Promise((resolve, reject) => { resolveReady = resolve; rejectReady = reject; }); ready.catch(() => {});
+  const stream = await openTinyAsrStream({ manager: tinyModels, language: settings.tinyasrLanguage, paragraph: settings.tinyasrParagraph,
+    onStart: () => resolveReady('tinyasr 模型加载成功；真实语音识别/质量未测'), onError: message => rejectReady(new Error(message)) });
+  try { return await ready; } finally { stream.close(); }
 }
 
 async function testLocalStream() {
@@ -1412,6 +1447,7 @@ function coerceSetting(k, v) {
 }
 
 function applySettingSideEffects(changed) {
+  if ('context' in changed) for (const stream of localStreams.values()) stream.configure({ context: profiles.activeOf(settings)?.context || '' });
   if (!win) return;
   if ('opacity' in changed) applyOpacity();
   if ('theme' in changed) {
@@ -1438,7 +1474,7 @@ function applySettingsPatch(patch) {
   // 资料正文写进当前那套
   const text = {};
   for (const k of ['context', 'customPrompt']) if (typeof patch[k] === 'string') text[k] = patch[k].slice(0, 200000);
-  if (Object.keys(text).length) Object.assign(settings, profiles.patchProfile(settings, settings.activeProfile, text));
+  if (Object.keys(text).length) { Object.assign(settings, profiles.patchProfile(settings, settings.activeProfile, text)); changed.context = true; }
   for (const [k, v] of Object.entries(patch)) {
     if (!(k in DEFAULTS) || ['bounds', 'displayBounds', 'serviceManualFields', 'profiles', 'activeProfile'].includes(k)) continue;
     if (SECRET_KEYS.includes(k)) {
@@ -1483,7 +1519,7 @@ function applySettingsPatch(patch) {
     }
   }
   const normalized = normalizeSettings(settings, DEFAULTS);
-  for (const k of ['asrScene', 'autoTrigger', 'asrAdapter', 'asrEngineUrl']) {
+  for (const k of ['asrScene', 'autoTrigger', 'asrAdapter', 'asrEngineUrl', 'asrProvider', 'tinyasrLanguage', 'tinyasrFallback', 'tinyasrParagraph']) {
     if (normalized[k] !== settings[k]) changed[k] = true;
     settings[k] = normalized[k];
   }
@@ -1705,7 +1741,18 @@ function setupIpc() {
     const stream = localStreams.get(id);
     if (stream) stream.finish();
   });
-  handle('asr:metrics', () => asrMetrics.snapshot());
+  handle('asr:metrics', () => ({ ...asrMetrics.snapshot(), tinyasr: Object.fromEntries(tinyDiagnostics) }));
+  handle('models:status', () => tinyModels.status({ verify: true }));
+  handle('models:download', async (_e, id) => { try { return { ok: true, state: await tinyModels.install(id) }; } catch (err) { return { ok: false, error: errMsg(err) }; } });
+  handle('models:cancel', (_e, id) => { tinyModels.cancel(id); return true; });
+  handle('models:remove', async (_e, id) => { try { return { ok: true, state: await tinyModels.remove(id) }; } catch (err) { return { ok: false, error: errMsg(err) }; } });
+  handle('models:import', async (_e, id) => {
+    try {
+      const selected = await dialog.showOpenDialog(win, { title: '导入固定版本 tinyasr 官方 gzip 模型', properties: ['openFile'], filters: [{ name: 'tinyasr gzip', extensions: ['gz'] }] });
+      if (selected.canceled || !selected.filePaths[0]) return { cancelled: true };
+      return { ok: true, state: await tinyModels.importFile(id, selected.filePaths[0]) };
+    } catch (err) { return { ok: false, error: errMsg(err) }; }
+  });
 
   handle('ai:ask', (_e, payload) => {
     const id = String((payload && payload.id) || Date.now()).slice(0, 64);
@@ -1730,6 +1777,7 @@ function setupIpc() {
 
   handle('test:asr', async () => {
     try {
+      if (usingTiny()) return { ok: true, message: await testTinyModels() };
       if (settings.asrProvider === 'realtime') return { ok: true, message: await testRealtime() };
       if (settings.asrProvider === 'openai' && settings.asrStreamUrl && !validateAsrStreamUrl(settings.asrStreamUrl)) {
         return { ok: true, message: await testLocalStream() };
@@ -1760,11 +1808,12 @@ function setupIpc() {
   });
   handle('diagnostics:run', async () => {
     const localState = await localService.ensure();
+    const modelState = usingTiny() ? await tinyModels.status({ verify: true }) : null;
     const keyPresent = Object.fromEntries(SECRET_KEYS.map(k => [k, Boolean(getSecret(k))]));
     keyPresent.asrToken = getSecret(settings.asrProvider === 'deepseek' ? 'deepseekKey' : 'asrKey');
     return require('./lib/diagnostics').diagnose({ settings, permissions: permissionStatus(), secretErrors: [...secretErrors], keyPresent,
-      fetcher: (...args) => net.fetch(...args), localState, testLlm: () => testDeepseek(8000),
-      testAsr: () => settings.asrProvider === 'realtime' ? testRealtime() : transcribe(silentWav(0.2), settings.asrProvider, { timeoutMs: 8000, totalMs: 8000, attempts: 1 }) });
+      fetcher: (...args) => net.fetch(...args), localState, modelState, tinyDiagnostics: Object.fromEntries(tinyDiagnostics), testLlm: () => testDeepseek(8000),
+      testAsr: () => usingTiny() ? testTinyModels() : settings.asrProvider === 'realtime' ? testRealtime() : transcribe(silentWav(0.2), settings.asrProvider, { timeoutMs: 8000, totalMs: 8000, attempts: 1 }) });
   });
 
   handle('perm:status', () => permissionStatus());
@@ -1824,6 +1873,8 @@ app.whenReady().then(() => {
 });
 
 app.on('before-quit', () => {
+  for (const stream of localStreams.values()) stream.close();
+  localStreams.clear();
   quitting = true;
   localService.close().catch(() => {});
 });

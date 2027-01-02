@@ -92,9 +92,9 @@
       <div class="onboard-body" id="obBody">
         <div class="ob-step" data-step="1">
           <h2>选择云端或本地模式</h2>
-          <label class="field"><span>使用模式</span><select id="obMode"><option value="cloud">云端服务</option><option value="local">本机 ASR / LLM</option></select></label>
+          <label class="field"><span>使用模式</span><select id="obMode"><option value="cloud">云端服务</option><option value="local">本机 ASR / LLM</option><option value="tinyasr">本机轻量 ASR（离线）</option></select></label>
           <div class="test-row"><button type="button" class="btn small" id="btnObDetect">自动探测本机服务</button><span class="test-result" id="obDetectResult"></span></div>
-          <p>转写和回答默认都用它。到 <span class="selectable">platform.deepseek.com</span> 注册并创建一个 Key，粘贴到这里。</p>
+          <p id="obTinyHint" hidden>轻量 ASR 首次下载/导入模型后可断网转写，无需 ASR Key。模型在设置中管理；回答仍需单独配置 LLM。</p><div id="obCloudFields"><p>转写和回答默认都用它。到 <span class="selectable">platform.deepseek.com</span> 注册并创建一个 Key，粘贴到这里。</p>
           <label class="field">
             <span>API Key</span>
             <input type="password" id="obKey" placeholder="sk-…" spellcheck="false" autocomplete="off" />
@@ -103,7 +103,7 @@
             <button type="button" class="btn small" id="btnObTest">测试连接</button>
             <span class="test-result" id="obTestResult"></span>
           </div>
-          <p class="hint">Key 保存在本机。想换别的转写服务，之后到"设置"里改。</p>
+          <p class="hint">Key 保存在本机。想换别的转写服务，之后到"设置"里改。</p></div>
         </div>
 
         <div class="ob-step" data-step="2" hidden>
@@ -229,9 +229,17 @@
           <select name="asrProvider">
             <option value="deepseek">DeepSeek 语音识别（用上面同一个 Key）</option>
             <option value="openai">OpenAI 兼容接口（硅基流动 / OpenAI / Groq 等）</option>
+            <option value="tinyasr">本机轻量 tinyasr（首次下载后离线）</option>
             <option value="realtime">阿里云百炼实时转写（边说边出字，另需 Key）</option>
           </select>
         </label>
+        <div id="tinyasrFields" hidden>
+          <label class="field"><span>轻量识别语言</span><select name="tinyasrLanguage"><option value="zh-Hans">简体中文</option><option value="zh-Hant">繁体中文</option><option value="en">英文（另需模型）</option><option value="auto">tinylid 自动选择已安装语言</option></select></label>
+          <label class="field"><span>轻量引擎失败时</span><select name="tinyasrFallback"><option value="">停止并提示恢复模型</option><option value="qwen">Qwen / OpenAI 兼容快照</option><option value="funasr">FunASR 外部流式服务</option></select></label>
+          <label class="check"><input type="checkbox" name="tinyasrParagraph" />启用 tinypar 段落修正（需可选模型）</label>
+          <p class="hint">ASR 无需地址/Key；回答仍需配置 LLM。首次按需下载，或导入下列固定版本的官方 .gz 文件。模型升级后重新监听。英文和其他语言的识别能力取决于已安装模型。</p>
+          <button type="button" id="btnTinyRequired" class="btn small">下载当前语言必需模型</button><p id="modelSummary" class="hint"></p><div id="modelList"></div><p id="modelResult" class="test-result"></p>
+        </div>
         <label class="field"><span>使用场景</span><select name="asrScene">
           <option value="default">沿用当前设置</option><option value="auto">自动判断</option>
           <option value="meeting">会议</option><option value="interview">面试</option>
@@ -253,7 +261,7 @@
             <label class="field"><span>语言（可空）</span><input name="asrLanguage" spellcheck="false" placeholder="zh" /></label>
           </div>
           <label class="field"><span>本地流式地址（可选）</span><input name="asrStreamUrl" spellcheck="false" placeholder="ws://127.0.0.1:8041/v1/asr/stream" /></label>
-          <label class="field"><span>内嵌桥接引擎</span><select name="asrAdapter"><option value="qwen">Qwen REST 快照</option><option value="funasr">FunASR 真流式（外部服务）</option></select></label>
+          <label class="field"><span>内嵌桥接引擎</span><select name="asrAdapter"><option value="qwen">Qwen REST 快照</option><option value="funasr">FunASR 真流式（外部服务）</option><option value="tinyasr">tinyasr WASM（内置）</option></select></label>
           <label class="field"><span>FunASR 引擎地址</span><input name="asrEngineUrl" spellcheck="false" placeholder="ws://127.0.0.1:10095" /></label>
           <p class="hint">模型由外部服务管理；引擎修改后重新监听生效。</p>
           <p class="hint">填了本地流式服务地址后优先走持续音频流；连接失败自动退回上面的兼容接口。</p>
