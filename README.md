@@ -146,7 +146,7 @@ export ELECTRON_MIRROR=https://npmmirror.com/mirrors/electron/
 
 ## 转写加速与本地流式
 
-新增 **本机轻量 tinyasr** 选项：无需部署服务或填写 ASR Key，首次按需下载/离线导入中文、Silero VAD 与 tinylid 模型后可断网转写。AI 回答仍需配置 LLM。原默认引擎保留，Qwen/FunASR 继续作为高准确/显式兜底选项。设置显示下载进度、版本、状态与解压磁盘占用，缺失/损坏时提示修复或按配置降级。中文下载约 35.5 MiB；英文与 tinypar 为可选模型，不将所有语言模型放入安装包。真实质量/设备性能未测，不宣称替代 Qwen3。[操作、基准门槛与限制](docs/tinyasr.md)，[Apache-2.0 / YODAS CC BY 3.0 / Silero MIT 归属](src/vendor/tinyasr/NOTICE)。
+新增 **本机轻量 tinyasr** 选项：无需部署服务或填写 ASR Key，首次按需下载/离线导入中文、Silero VAD 与 tinylid 模型后可断网转写。关闭“自动回答”后，监听无需 LLM Key；语音跟随也无需 LLM Key。AI 回答仍需配置 LLM。原默认引擎保留，Qwen/FunASR 继续作为高准确/显式兜底选项。设置显示下载进度、版本、状态与解压磁盘占用，缺失/损坏时提示修复或按配置降级。中文下载约 35.5 MiB；英文与 tinypar 为可选模型，不将所有语言模型放入安装包。真实质量/设备性能未测，不宣称替代 Qwen3。[操作、基准门槛与限制](docs/tinyasr.md)，[Apache-2.0 / YODAS CC BY 3.0 / Silero MIT 归属](src/vendor/tinyasr/NOTICE)。
 
 设置 → 语音转写 → 高级设置提供这些选项：
 

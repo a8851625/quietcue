@@ -28,10 +28,14 @@ async function main() {
   }
   const fixturePath = path.join(OUT, 'fixture.json'); fs.writeFileSync(fixturePath, JSON.stringify({ lock, rows, dir }));
   const userData = path.join(OUT, 'userData'); fs.mkdirSync(userData, { recursive: true });
-  fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({ onboarded: true, asrProvider: 'tinyasr', asrAdapter: 'tinyasr', saveSessions: false, checkUpdates: false, captureSystem: false, deepseekBaseUrl: 'http://127.0.0.1:1', profiles: [{ id: 'test', name: 'Test', context: '张明 tinyasr', customPrompt: '' }], activeProfile: 'test' }));
+  fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({ onboarded: true, asrProvider: 'tinyasr', asrAdapter: 'tinyasr', saveSessions: false, checkUpdates: false, captureSystem: false, deepseekKey: '', autoAnswer: false, profiles: [{ id: 'test', name: 'Test', context: '张明 tinyasr', customPrompt: '' }], activeProfile: 'test' }));
   const wav = path.join(dir, 'tone.wav'); require('./audio-fixture').writeSynthWav(wav, 2, 48000);
   const port = 21000 + Math.floor(Math.random() * 19000);
   const env = { ...process.env, QC_USER_DATA: userData, QC_TINY_FIXTURE: fixturePath }; delete env.ELECTRON_RUN_AS_NODE;
+  const apiRequests = () => {
+    const file = path.join(dir, 'api-requests.jsonl');
+    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse) : [];
+  };
   const child = spawn(require('electron'), [...(process.env.QC_NO_SANDBOX === '1' ? ['--no-sandbox'] : []), 'test/tinyasr-host.js', `--remote-debugging-port=${port}`, '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-audio-capture=${wav}`], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let logs = ''; child.stdout.on('data', d => logs += d); child.stderr.on('data', d => logs += d);
   let ws, server, wss;
@@ -93,14 +97,37 @@ async function main() {
     const before = calls.length; const offline = await run('window.qc.localStreamStart("follow")'); await until(`tinyEvents.some(e=>e.id===${offline.id}&&e.type==='started')`);
     await run(`window.qc.localStreamPush(${offline.id},new Float32Array(1600).fill(.1),true);window.qc.localStreamStop(${offline.id});true`); await until(`tinyEvents.some(e=>e.id===${offline.id}&&e.type==='closed')`);
     check('follow channel uses offline entry with no remote ASR requests', calls.length === before && await run(`tinyEvents.some(e=>e.id===${offline.id}&&e.who==='follow'&&e.words)`));
-    await run("document.getElementById('autoAnswer').checked=false; document.getElementById('autoAnswer').dispatchEvent(new Event('change')); true");
-    await wait(100);
+    const configuration = await run('window.qc.getSettings()');
+    check('offline case uses default remote LLM URL, empty Key and disabled auto-answer', configuration.deepseekBaseUrl === 'https://api.deepseek.com' && !configuration.deepseekKey && !configuration.autoAnswer);
+    const apiBefore = apiRequests().length;
+    const listenBefore = await run('tinyEvents.length');
     await run("document.getElementById('btnListen').click(); true");
     await until("document.getElementById('transcriptBody').textContent.includes('你们团队')");
     check('real renderer shows provisional text while listening', await run("document.getElementById('btnListenText').textContent==='停止监听' && !document.getElementById('transcriptBody').textContent.includes('几个人')"));
     await run("document.getElementById('btnListen').click(); true");
     await until("document.getElementById('transcriptBody').textContent.includes('你们团队有几个人')");
     check('real renderer settles corrected final once and stops capture', await run("document.getElementById('btnListenText').textContent==='开始监听' && document.getElementById('transcriptBody').textContent.split('你们团队有几个人').length===2"));
+    await until(`tinyEvents.slice(${listenBefore}).some(e=>e.who==='me'&&e.type==='closed')`);
+    check('offline listening releases its main-process channel', await run(`tinyEvents.slice(${listenBefore}).some(e=>e.who==='me'&&e.type==='started'&&e.adapter==='tinyasr')`));
+    // Follow never asks AI, even when automatic answers are enabled in the assistant.
+    await run("document.getElementById('autoAnswer').checked=true; document.getElementById('autoAnswer').dispatchEvent(new Event('change')); true");
+    await until('(async()=> (await window.qc.getSettings()).autoAnswer)()');
+    await run("document.getElementById('btnListen').click(); true");
+    check('auto-answer listening still asks for the remote LLM Key', await run("document.getElementById('btnListenText').textContent==='开始监听' && !document.getElementById('statusbar').hidden && document.getElementById('statusbar').textContent.includes('还没填 DeepSeek API Key')"));
+    await run("document.querySelector('[data-tab=prompter]').click(); document.getElementById('btnPrompterEdit').click(); document.getElementById('prompterEdit').value='你们团队有几个人？'; document.getElementById('prompterEdit').dispatchEvent(new Event('input')); document.getElementById('btnPrompterEdit').click(); document.getElementById('prompterFollow').click(); true");
+    const followBefore = await run('tinyEvents.length');
+    await run("document.getElementById('btnPrompterPlay').click(); true");
+    const followId = await until(`tinyEvents.slice(${followBefore}).find(e=>e.who==='follow'&&e.type==='started')?.id`);
+    await until(`tinyEvents.some(e=>e.id===${followId}&&e.type==='text'&&!e.final)`);
+    check('real renderer starts offline follow without an LLM Key and aligns text', await run("document.getElementById('btnPrompterPlay').textContent==='暂停' && Array.from(CSS.highlights.get('qc-read')||[]).some(r=>r.toString().includes('你们团队'))"));
+    await run("document.getElementById('btnPrompterPlay').click(); true");
+    await until(`tinyEvents.some(e=>e.id===${followId}&&e.type==='closed')`);
+    check('stopping follow releases its channel and capture', await run("document.getElementById('btnPrompterPlay').textContent==='开始跟随'"));
+    // Manual AI requests retain the main-process authentication check.
+    await run("document.querySelector('[data-tab=assist]').click(); document.getElementById('askInput').value='请解释方案'; document.getElementById('askInput').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true})); true");
+    await until("document.getElementById('answerBody').textContent.includes('还没填 DeepSeek API Key')");
+    check('manual AI still reports missing LLM authentication', await run("document.getElementById('answerBody').textContent.includes('还没填 DeepSeek API Key')"));
+    check('offline listening/follow and rejected AI issue no ASR or LLM API requests', apiRequests().length === apiBefore && calls.length === before);
     check('security boundary remains isolated', await run("typeof require === 'undefined' && typeof window.qc.modelStatus === 'function'"));
     run('window.qc.quit()').catch(() => {});
   } finally {

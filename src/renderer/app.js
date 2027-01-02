@@ -297,11 +297,11 @@
     return true;
   }
 
-  // 转写和回答还缺哪些 Key，返回 [{ name: 设置项, label }]
-  function missingKeys() {
+  // 只检查本次操作会用到的服务；语音跟随不生成回答。
+  function missingKeys({ answer = S.autoAnswer } = {}) {
     const has = (k) => Boolean(String(S[k] || '').trim());
     const out = [];
-    if (!has('deepseekKey') && !window.QCUI.isLocal(S.deepseekBaseUrl)) out.push({ name: 'deepseekKey', label: 'DeepSeek API Key' });
+    if ((answer || S.asrProvider === 'deepseek') && !has('deepseekKey') && !window.QCUI.isLocal(S.deepseekBaseUrl)) out.push({ name: 'deepseekKey', label: 'DeepSeek API Key' });
     if (S.asrProvider === 'openai' && S.asrAdapter !== 'tinyasr' && !has('asrKey') && !window.QCUI.isLocal(S.asrBaseUrl)) out.push({ name: 'asrKey', label: '转写服务 API Key' });
     if (isRealtime() && !has('rtUrl')) out.push({ name: 'rtUrl', label: '实时转写接口地址' });
     if (isRealtime() && !has('rtKey')) out.push({ name: 'rtKey', label: '实时转写 API Key' });
@@ -1776,7 +1776,7 @@
   function canFollow() {
     if (state.paused) { showStatus('先点击继续，再开始跟随', 'info'); return false; }
     if (blockedByOnboard()) return false;
-    const missing = missingKeys();
+    const missing = missingKeys({ answer: false });
     if (missing.length) {
       askForKeys(missing);
       return false;

@@ -2,7 +2,7 @@
 
 本机轻量选项使用固定 TinyASR API v10、单线程 SIMD WASM 和每通道独立 Node Worker。源码和二进制修订、模型修订、下载大小与压缩 SHA256 在 `src/vendor/tinyasr/source.json`；许可文本和归属随应用资源分发。默认配置仍保留原引擎，Qwen/FunASR 是高准确或显式兜底选项。当前没有真实语音质量结论，不宣称替代 Qwen3 或生产可用。
 
-设置 → 转写服务 → 本机轻量 tinyasr；引导也可选择本机轻量。首次依次安装 Silero VAD、tinylid、中文模型，之后断网可识别，无需 ASR 地址/Key、Rust 或本机服务。AI 回答仍需单独配置 LLM。简体/繁体使用同一中文模型；英文需额外下载 en-ru-uk 模型。本 MVP 只提供中文与英文入口，不打包所有语言。模型压缩参考：中文约 35.5 MiB、tinylid 约 3.7 MiB、VAD 约 1.8 MiB、tinypar 约 0.7 MiB；实际解压占用以界面为准。上游“约 120 MiB 常驻”不是 QuietCue 双通道测量。
+设置 → 转写服务 → 本机轻量 tinyasr；引导也可选择本机轻量。首次依次安装 Silero VAD、tinylid、中文模型，之后断网可识别，无需 ASR 地址/Key、Rust 或本机服务。仅离线转写时关闭“自动回答”，即可在未填写 LLM Key 时开始监听；语音跟随始终无需 LLM Key。AI 回答仍需单独配置 LLM，开启自动回答的监听会检查该配置。简体/繁体使用同一中文模型；英文需额外下载 en-ru-uk 模型。本 MVP 只提供中文与英文入口，不打包所有语言。模型压缩参考：中文约 35.5 MiB、tinylid 约 3.7 MiB、VAD 约 1.8 MiB、tinypar 约 0.7 MiB；实际解压占用以界面为准。上游“约 120 MiB 常驻”不是 QuietCue 双通道测量。
 
 下载只访问清单中的固定 Hugging Face 修订。离线导入用原始官方 `zh.tzf.gz`、`silero_vad.onnx.gz`、`tinylid.bin.gz`（可选 `en-ru-uk.tzf.gz` / `tinypar.tpar.gz`），不要重压缩；版本/大小/SHA256 不匹配会拒绝。下载和导入先有界解压到临时目录，再原子激活索引，失败清理临时文件、保留旧安装。gzip 是单文件，不接受 zip/tar 或归档路径；模型存在时还校验解压文件哈希。下载可取消；监听/跟随占用时更新与删除被拒绝。新模型版本由后续源码更新固定清单，不从不可信远端清单加载运行时代码。
 

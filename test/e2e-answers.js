@@ -225,6 +225,27 @@ function setupPage() {
 // ---------------------------------------------------------------------------
 
 const CASES = {
+  '关闭自动回答仍检查云端 ASR 的认证': async () => {
+    const $ = id => document.getElementById(id);
+    const set = async patch => {
+      for (const [name, value] of Object.entries(patch)) {
+        const el = $('settingsForm').elements[name];
+        el.value = value; el.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await T.wait(600);
+    };
+    $('autoAnswer').checked = false;
+    $('autoAnswer').dispatchEvent(new Event('change'));
+    await set({ deepseekKey: '', deepseekBaseUrl: 'https://api.deepseek.com' });
+    $('btnListen').click(); await T.wait(50);
+    T.check('DeepSeek ASR 仍要求共用 Key', !T.settings().autoAnswer && !T.caps.me && T.status().includes('DeepSeek API Key'), T.status());
+    await set({ asrProvider: 'openai', asrBaseUrl: 'https://asr.example/v1', asrKey: '' });
+    $('btnListen').click(); await T.wait(50);
+    T.check('远程 OpenAI ASR 仍要求转写 Key', !T.caps.me && T.status().includes('转写服务 API Key') && !T.status().includes('DeepSeek'), T.status());
+    await set({ asrProvider: 'realtime', rtUrl: '', rtKey: '' });
+    $('btnListen').click(); await T.wait(50);
+    T.check('实时 ASR 仍要求接口地址和 Key', !T.caps.me && T.status().includes('实时转写接口地址') && T.status().includes('实时转写 API Key'), T.status());
+  },
   '场景智能：设置入口、监听参数、导入和实时手动优先': async () => {
     const set = async (name, value) => {
       const el = document.getElementById('settingsForm').elements[name];
