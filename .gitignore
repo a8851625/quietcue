@@ -6,3 +6,4 @@ out/
 Thumbs.db
 .env
 .env.*
+electron-builder.local.cjs

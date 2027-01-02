@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { fileURLToPath } = require('url');
 const {
   app,
+  autoUpdater: nativeAutoUpdater,
   BrowserWindow,
   Menu,
   Tray,
@@ -36,7 +37,8 @@ const { withRetry, describeError, HttpError } = require('./lib/retry');
 const { createSessionStore, toMarkdown, exportName } = require('./lib/sessions');
 const profiles = require('./lib/profiles');
 const { openAsrStream, checkStreamUrl } = require('./lib/asr-stream');
-const { parseRelease } = require('./lib/update');
+const { RELEASES_API, canSelfUpdate, shouldCheckAtStartup, verifyNativeMacUpdate, createUpdateController } = require('./lib/update');
+const { createDiagnosticStore, exportDiagnostics, errorSummary } = require('./lib/diagnostic-export');
 const { clampSetting, normalizeSettings, idsToAbort, normalizeTheme, normalizeAsrMode, normalizeAsrFallback } = require('./lib/settings');
 const settingsTransfer = require('./lib/settings-transfer');
 const adaptiveTheme = require('./lib/adaptive-theme');
@@ -50,6 +52,9 @@ const DEV = !app.isPackaged || process.env.QC_DEV === '1';
 const devEnv = (k) => (DEV ? process.env[k] : undefined);
 
 if (process.env.QC_USER_DATA) app.setPath('userData', process.env.QC_USER_DATA);
+const diagnosticStore = createDiagnosticStore(path.join(app.getPath('userData'), 'diagnostics', 'events.json'));
+diagnosticStore.record('startup', null, 'started');
+process.on('uncaughtExceptionMonitor', error => diagnosticStore.record('startup', error));
 
 // ---------------------------------------------------------------------------
 // 设置
@@ -1169,7 +1174,13 @@ function localStreamTarget() {
   return { host, port, url: raw, qwenUrl: `${trimSlash(settings.asrBaseUrl)}/audio/transcriptions`, apiKey: getSecret('asrKey'), model: settings.asrModel, adapter: settings.asrAdapter, engineUrl: settings.asrEngineUrl,
     key: `${settings.asrAdapter}|${settings.asrEngineUrl}|${raw}|${settings.asrBaseUrl}|${settings.asrModel}|${getSecret('asrKey')}` };
 }
-const localService = services.createServiceManager({ start: startLocalStreamServer, fetcher: (...args) => net.fetch(...args), options: localStreamTarget, onState: s => sendToRenderer('services:state', s) });
+const localService = services.createServiceManager({
+  start: startLocalStreamServer, fetcher: (...args) => net.fetch(...args), options: localStreamTarget,
+  onState: state => {
+    if (state.source !== '未配置' && !state.healthy) diagnosticStore.record('service', new Error('service unavailable'));
+    sendToRenderer('services:state', state);
+  },
+});
 const ensureEmbeddedLocalServer = () => localService.ensure();
 
 function localStreamOptions(opts = {}) {
@@ -1277,64 +1288,33 @@ async function testLocalStream() {
 // 检查更新
 // ---------------------------------------------------------------------------
 
-const RELEASES_URL = 'https://github.com/stargif/quietcue/releases/latest';
-const RELEASES_API = 'https://api.github.com/repos/stargif/quietcue/releases/latest';
-
-// 能自己装的：Windows 安装版、签过名的 macOS 版。便携版和没签名的 macOS 版只能提示去下载
-const CAN_SELF_UPDATE =
-  app.isPackaged && (IS_WIN ? !process.env.PORTABLE_EXECUTABLE_DIR : IS_MAC && require('../package.json').signedBuild === true);
-
-// status：'' 没有更新，available，downloading，ready，error
-let update = { status: '', version: '', selfUpdate: CAN_SELF_UPDATE, percent: 0, message: '' };
-let updater = null;
-
-function setUpdate(patch) {
-  update = { ...update, ...patch };
-  sendToRenderer('update:state', update);
-}
-
-async function checkUpdate() {
-  if (['downloading', 'ready'].includes(update.status)) return update;
-  const res = await net.fetch(devEnv('QC_UPDATE_API') || RELEASES_API, {
-    headers: { Accept: 'application/vnd.github+json' },
-    signal: AbortSignal.timeout(15000),
-  });
-  if (!res.ok) throw new Error(`检查更新失败：HTTP ${res.status}`);
-  const found = parseRelease(await res.json(), app.getVersion());
-  setUpdate(found ? { status: 'available', version: found.version, message: '' } : { status: '', version: '', message: '' });
-  return update;
-}
-
-function getUpdater() {
-  if (updater) return updater;
-  updater = require('electron-updater').autoUpdater;
-  updater.autoDownload = false;
-  updater.autoInstallOnAppQuit = false; // 只在用户点了之后才装
-  updater.on('download-progress', (p) => setUpdate({ percent: Math.round(p.percent) }));
-  updater.on('update-downloaded', (info) => setUpdate({ status: 'ready', version: info.version }));
-  updater.on('error', (err) => setUpdate({ status: 'error', message: errMsg(err).slice(0, 200) }));
-  return updater;
-}
-
-async function applyUpdate() {
-  if (update.status === 'ready') {
-    quitting = true; // 否则窗口的 close 会被拦成隐藏
-    getUpdater().quitAndInstall();
-    return;
-  }
-  if (!CAN_SELF_UPDATE || update.status === 'error') {
-    await shell.openExternal(RELEASES_URL);
-    return;
-  }
-  if (update.status !== 'available') return;
-  setUpdate({ status: 'downloading', percent: 0 });
-  try {
-    await getUpdater().checkForUpdates();
-    await getUpdater().downloadUpdate();
-  } catch (err) {
-    setUpdate({ status: 'error', message: errMsg(err).slice(0, 200) });
-  }
-}
+const buildMetadata = require('../package.json');
+const updateController = createUpdateController({
+  eligible: canSelfUpdate({ packaged: app.isPackaged, platform: process.platform,
+    portable: Boolean(process.env.PORTABLE_EXECUTABLE_DIR), signedBuild: buildMetadata.signedBuild,
+    releaseUpdatesEnabled: buildMetadata.releaseUpdatesEnabled }),
+  currentVersion: app.getVersion(),
+  fetchRelease: async () => {
+    const res = await net.fetch(devEnv('QC_UPDATE_API') || RELEASES_API, {
+      headers: { Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  },
+  makeUpdater: () => {
+    const updater = require('electron-updater').autoUpdater;
+    updater.logger = { info() {}, debug() {}, warn: error => diagnosticStore.record('update', error), error: error => diagnosticStore.record('update', error) };
+    return updater;
+  },
+  openDownload: url => shell.openExternal(url),
+  // Squirrel verifies the same signing identity before offering installation.
+  verifyDownload: options => IS_MAC ? verifyNativeMacUpdate(nativeAutoUpdater, options) : Promise.resolve(),
+  install: updater => { quitting = true; if (IS_MAC) nativeAutoUpdater.quitAndInstall(); else updater.quitAndInstall(); },
+  onState: state => sendToRenderer('update:state', state),
+  onError: error => { quitting = false; diagnosticStore.record('update', error); },
+});
+const checkUpdate = () => updateController.check();
+const applyUpdate = () => updateController.apply();
 
 async function testDeepseek(timeoutMs = 30000) {
   const key = getSecret('deepseekKey');
@@ -1673,6 +1653,7 @@ function setupIpc() {
     }
   });
   handle('update:apply', () => applyUpdate());
+  handle('update:disable', () => updateController.disable());
 
   handle('files:pick', () => pickContextFiles());
   // 拖进窗口的文件由页面读成字节传过来；当提词稿时保留连续空行
@@ -1806,6 +1787,19 @@ function setupIpc() {
     saveSettings(); applySettingSideEffects(changed);
     return { settings: publicSettings(), found: { asr: Boolean(found.asr), llm: Boolean(found.llm), bridge: found.bridge }, applied: Object.keys(patch) };
   });
+  handle('diagnostics:export', async () => {
+    let permissions = { mic: 'unknown', screen: 'unknown' };
+    if (IS_MAC) { try { permissions = permissionStatus(); } catch (_) { /* query only, no prompt */ } }
+    const result = await exportDiagnostics({
+      choose: () => dialog.showSaveDialog(win, { title: '导出脱敏诊断', defaultPath: 'QuietCue-diagnostics.json', filters: [{ name: 'JSON', extensions: ['json'] }] }),
+      input: { version: app.getVersion(), platform: process.platform, arch: process.arch,
+        packaged: app.isPackaged, signedBuild: buildMetadata.signedBuild, permissions,
+        engine: usingTiny() ? 'tinyasr' : settings.asrProvider === 'openai' ? settings.asrAdapter : settings.asrProvider,
+        service: localService.snapshot(), update: updateController.snapshot(), events: diagnosticStore.snapshot() },
+    });
+    if (!result.ok) diagnosticStore.record('export', new Error('export failed'));
+    return result;
+  });
   handle('diagnostics:run', async () => {
     const localState = await localService.ensure();
     const modelState = usingTiny() ? await tinyModels.status({ verify: true }) : null;
@@ -1867,9 +1861,14 @@ app.whenReady().then(() => {
   createWindow();
   createTray();
   registerShortcuts();
-  if (settings.checkUpdates && (app.isPackaged || devEnv('QC_UPDATE_API'))) {
-    setTimeout(() => checkUpdate().catch((err) => console.error('检查更新失败', errMsg(err))), 5000);
+  diagnosticStore.record('startup', null, 'ready');
+  if (shouldCheckAtStartup({ enabled: settings.checkUpdates, packaged: app.isPackaged, developmentApi: devEnv('QC_UPDATE_API') })) {
+    setTimeout(() => { if (settings.checkUpdates) checkUpdate(); }, 5000);
   }
+}).catch(error => {
+  diagnosticStore.record('startup', error);
+  console.error('QuietCue 启动失败（' + errorSummary(error).category + '）；诊断类别保存在 userData/diagnostics/events.json');
+  app.exit(1);
 });
 
 app.on('before-quit', () => {

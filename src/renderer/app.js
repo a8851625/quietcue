@@ -2355,12 +2355,13 @@
       available: `有新版本 ${u.version}`,
       downloading: `正在下载 ${u.version}（${u.percent}%）`,
       ready: `${u.version} 已下载好`,
-      error: `更新失败：${u.message}`,
+      error: u.message,
+      disabled: '本次运行已停用更新',
     }[u.status];
     $('updateText').textContent = text || `当前版本 ${S.version || ''}`;
     btn.hidden = !['available', 'ready', 'error'].includes(u.status);
     btn.textContent = u.status === 'ready' ? '重启并更新' : u.status === 'available' && u.selfUpdate ? '下载更新' : '打开下载页';
-    $('btnCheckUpdate').hidden = Boolean(text);
+    $('btnCheckUpdate').hidden = ['downloading', 'ready', 'disabled'].includes(u.status);
   }
 
   async function checkUpdate() {
@@ -2375,6 +2376,7 @@
     renderUpdate({ status: '' });
     $('btnCheckUpdate').addEventListener('click', checkUpdate);
     $('btnUpdate').addEventListener('click', () => window.qc.applyUpdate());
+    $('btnDisableUpdates').addEventListener('click', async () => renderUpdate(await window.qc.disableUpdates()));
   }
 
   function onSettingsChanged(patch) {
@@ -2630,6 +2632,13 @@
       const btn = $('btnRestartService'); btn.disabled = true;
       try { renderServiceStatus(await window.qc.restartService()); }
       catch (_) { showStatus('服务重启失败：检查流式地址和端口', 'error'); }
+      finally { btn.disabled = false; }
+    });
+    $('btnExportDiagnostics').addEventListener('click', async () => {
+      const btn = $('btnExportDiagnostics'); btn.disabled = true;
+      try { const result = await window.qc.exportDiagnostics();
+        if (!result.canceled) showStatus(result.ok ? '已导出脱敏诊断' : result.error, result.ok ? 'info' : 'error');
+      } catch (_) { showStatus('诊断导出失败，请重试', 'error'); }
       finally { btn.disabled = false; }
     });
     $('btnDiagnose').addEventListener('click', async () => {

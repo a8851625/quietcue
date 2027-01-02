@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "items": [
+    { "id": "M1", "status": "MANUAL_PENDING", "sourceSha": null, "evidence": [] },
+    { "id": "M2", "status": "MANUAL_PENDING", "sourceSha": null, "evidence": [] },
+    { "id": "M3", "status": "MANUAL_PENDING", "sourceSha": null, "evidence": [] }
+  ],
+  "evidenceRecordTemplate": {
+    "command": "REPLACE with command without credentials",
+    "exitCode": null,
+    "observation": "REPLACE with actual result and limitations",
+    "applicationVersion": null,
+    "osHardware": null,
+    "identityTeam": null,
+    "installationPath": null,
+    "engineModelVersion": null,
+    "corpusHash": null
+  }
+}
